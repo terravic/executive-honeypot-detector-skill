@@ -29,7 +29,7 @@ def generate_report(
 ) -> dict[str, Any]:
     """Synthesize both structured JSON and rendered Markdown executive reports."""
     loaded = assets or load_and_validate_assets()
-    validated_session = validate_session_dict(session)
+    validated_session = validate_session_dict(session, assets=loaded)
     generated_at = _utc_now()
 
     risk = score_indicators(
@@ -105,16 +105,17 @@ def _render_markdown(
 ) -> str:
     """Populate assets/report_template.md and perform final OPSEC scrub."""
     conf = report_json["confidence"]
+    core_total = conf["core_tiers_total"]
     if conf["insufficient_data"]:
         confidence_warning = (
-            "> **PRELIMINARY ASSESSMENT NOTICE:** Fewer than 3 of the 5 core "
+            f"> **PRELIMINARY ASSESSMENT NOTICE:** Fewer than 3 of the {core_total} core "
             "counterintelligence tiers have been evaluated "
-            f"({conf['core_tiers_covered']}/5 covered). Treat this classification "
+            f"({conf['core_tiers_covered']}/{core_total} covered). Treat this classification "
             "as provisional until the unassessed blind spots below are reviewed."
         )
     else:
         confidence_warning = (
-            f"Assessment completed across {conf['core_tiers_covered']} of 5 core "
+            f"Assessment completed across {conf['core_tiers_covered']} of {core_total} core "
             "counterintelligence dimensions."
         )
 

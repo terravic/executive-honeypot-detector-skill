@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -13,12 +14,20 @@ CLI_PATH = PROJECT_ROOT / "scripts" / "honeypot_cli.py"
 FIXTURES_PATH = PROJECT_ROOT / "tests" / "fixtures" / "synthetic_scenarios.json"
 
 
-def _run_cli(args: list[str]) -> subprocess.CompletedProcess[str]:
+def _run_cli(
+    args: list[str],
+    env_overrides: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    if env_overrides:
+        env.update(env_overrides)
     return subprocess.run(
         [sys.executable, str(CLI_PATH), *args],
         cwd=str(PROJECT_ROOT),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        env=env,
         check=False,
     )
 
@@ -165,3 +174,127 @@ def test_cli_stateless_score_and_error_exit_codes(tmp_path: Path) -> None:
     assert purge_ok.returncode == 0
     purge_missing = _run_cli(["purge-session", "--session-file", str(session_file)])
     assert purge_missing.returncode == 2
+
+
+def test_cli_env_var_validation_and_empty_overrides() -> None:
+    for bad_level in ("BASIC_FORMAT", "TOTALLY_INVALID", ""):
+        proc = _run_cli(
+            ["validate-taxonomy"],
+            env_overrides={"HONEYPOT_SKILL_LOG_LEVEL": bad_level},
+        )
+        assert proc.returncode == 2
+        err = json.loads(proc.stderr)
+        assert err["error_type"] == "ValidationError"
+
+    empty_env_assets = _run_cli(
+        ["validate-taxonomy"],
+        env_overrides={"HONEYPOT_SKILL_ASSETS_DIR": ""},
+    )
+    assert empty_env_assets.returncode == 2
+    assert json.loads(empty_env_assets.stderr)["error_type"] == "ValidationError"
+
+    empty_flag_assets = _run_cli(["--assets-dir", "", "validate-taxonomy"])
+    assert empty_flag_assets.returncode == 2
+
+
+def test_cli_contract_unknown_coverage_purge_ordering_and_flag_conflicts(
+    tmp_path: Path,
+) -> None:
+    # 'unknown' observations must not inflate tier coverage.
+    unknown_obs = json.dumps(
+        [
+            {"id": "AV-01", "status": "unknown"},
+            {"id": "LV-01", "status": "unknown"},
+            {"id": "IE-01", "status": "unknown"},
+        ]
+    )
+    unk_proc = _run_cli(["score", "--observations-json", unknown_obs])
+    assert unk_proc.returncode == 0, unk_proc.stderr
+    assess = json.loads(unk_proc.stdout)["risk_assessment"]
+    assert assess["confidence"]["core_tiers_covered"] == 0
+    assert assess["confidence"]["insufficient_data"] is True
+    assert assess["confidence"]["level"] == "low"
+
+    # Conflicting flags and invalid UTF-8 narrative files fail closed with exit 2.
+    session_file = tmp_path / "conflict_session.json"
+    init_p = _run_cli(["init-session", "--session-file", str(session_file)])
+    assert init_p.returncode == 0, init_p.stderr
+    session_json_str = session_file.read_text(encoding="utf-8")
+
+    dual_session = _run_cli(
+        [
+            "analyze-turn",
+            "--session-file",
+            str(session_file),
+            "--session-json",
+            "{BROKEN",
+            "--narrative",
+            "Met abroad.",
+        ]
+    )
+    assert dual_session.returncode == 2
+
+    bad_utf8 = tmp_path / "bad_utf8.txt"
+    bad_utf8.write_bytes(b"\xff\xfe\xfd")
+    utf8_proc = _run_cli(
+        [
+            "analyze-turn",
+            "--session-file",
+            str(session_file),
+            "--narrative-file",
+            str(bad_utf8),
+        ]
+    )
+    assert utf8_proc.returncode == 2
+    assert json.loads(utf8_proc.stderr)["error_type"] == "ValidationError"
+
+    dual_narr = _run_cli(
+        [
+            "analyze-turn",
+            "--session-file",
+            str(session_file),
+            "--narrative",
+            "Inline",
+            "--narrative-file",
+            str(bad_utf8),
+        ]
+    )
+    assert dual_narr.returncode == 2
+
+    purge_stateless = _run_cli(
+        ["generate-report", "--session-json", session_json_str, "--purge-session"]
+    )
+    assert purge_stateless.returncode == 2
+
+    # NaN confidence in session JSON must fail closed with exit 2 (never emit NaN JSON).
+    nan_session = json.loads(session_json_str)
+    nan_session["indicators"] = {
+        "AV-01": {"id": "AV-01", "status": "present", "confidence": float("nan")}
+    }
+    nan_file = tmp_path / "nan_session.json"
+    nan_file.write_text(json.dumps(nan_session, allow_nan=True), encoding="utf-8")
+    nan_proc = _run_cli(["score", "--session-file", str(nan_file)])
+    assert nan_proc.returncode == 2
+
+    # Read-only session file with --purge-session must not write a lying output JSON.
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        ro_session = tmp_path / "ro_session.json"
+        ro_session.write_text(session_json_str, encoding="utf-8")
+        ro_out = tmp_path / "should_not_exist.json"
+        ro_session.chmod(0o444)
+        try:
+            ro_proc = _run_cli(
+                [
+                    "generate-report",
+                    "--session-file",
+                    str(ro_session),
+                    "--output-json",
+                    str(ro_out),
+                    "--purge-session",
+                ]
+            )
+            assert ro_proc.returncode == 2
+            assert ro_session.exists()
+            assert not ro_out.exists()
+        finally:
+            ro_session.chmod(0o644)

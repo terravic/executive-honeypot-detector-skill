@@ -13,7 +13,10 @@ from scripts.interview_engine import (
     load_session_from_json,
     process_turn,
     save_session_to_file,
+    select_next_probe,
+    validate_session_dict,
 )
+from scripts.bayesian_scorer import score_indicators
 from scripts.taxonomy_engine import load_and_validate_assets
 
 
@@ -86,3 +89,94 @@ def test_pause_resume_session_roundtrip_and_corrupted_json_handling(
         load_session_from_json("{not valid json")
     with pytest.raises(SessionError):
         load_session_from_json('{"partial": true}')
+
+
+def test_process_turn_sanitizes_structured_observation_evidence_and_counts_redactions() -> None:
+    assets = load_and_validate_assets()
+    session = create_session(
+        risk_profile="standard",
+        sensitive_terms=["Avery Placeholder", "Apex Corp"],
+        assets=assets,
+    )
+    res = process_turn(
+        session,
+        "Short factual update without PII.",
+        structured_observations=[
+            {
+                "id": "AV-01",
+                "status": "present",
+                "confidence": 0.9,
+                "evidence": (
+                    "Avery Placeholder from Apex Corp emailed secret@example.invalid "
+                    "and called 555-0199 from 192.0.2.42."
+                ),
+            }
+        ],
+        assets=assets,
+    )
+    ev = res["session"]["indicators"]["AV-01"]["evidence_excerpt"]
+    for forbidden in (
+        "Avery Placeholder",
+        "Apex Corp",
+        "secret@example.invalid",
+        "555-0199",
+        "192.0.2.42",
+    ):
+        assert forbidden not in ev
+    assert res["session"]["redaction_count"] >= 5
+    assert res["turn_analysis"]["redactions_applied"] >= 5
+
+
+def test_validate_session_dict_rejects_corrupt_types_and_nan_confidence() -> None:
+    assets = load_and_validate_assets()
+    base = create_session(risk_profile="standard", assets=assets)
+
+    corruptions = [
+        {"risk_profile": "bogus_profile"},
+        {"turn_count": True},
+        {"redaction_count": -1},
+        {"pending_followup_probes": "not-a-list"},
+        {"inferred_canary_domain": ["unhashable"]},
+        {"last_probe_tier": ["unhashable"]},
+        {"indicators": {"AV-01": {"status": "present", "confidence": float("nan")}}},
+        {"indicators": {"AV-01": {"status": "present", "confidence": 5.0}}},
+        {"indicators": {"AV-01": {"status": "present", "confidence": True}}},
+    ]
+    for patch in corruptions:
+        bad = {**base, **patch}
+        with pytest.raises(SessionError):
+            validate_session_dict(bad, assets=assets)
+
+
+def test_select_next_probe_triggers_early_stop_with_4_core_tiers_and_high_certainty() -> None:
+    assets = load_and_validate_assets()
+    session = create_session(risk_profile="high_exposure", assets=assets)
+    # Cover 5 core CI tiers (leaving tier_6_financial uncovered) with high CI posterior.
+    session["covered_tiers"] = [
+        "tier_1_approach",
+        "tier_2_identity",
+        "tier_3_elicitation",
+        "tier_4_acceleration",
+        "tier_5_technical",
+    ]
+    session["indicators"] = {
+        "AV-01": {"id": "AV-01", "tier": "tier_1_approach", "status": "present", "confidence": 0.95},
+        "LV-02": {"id": "LV-02", "tier": "tier_2_identity", "status": "present", "confidence": 0.95},
+        "IE-01": {"id": "IE-01", "tier": "tier_3_elicitation", "status": "present", "confidence": 0.95},
+        "IA-01": {"id": "IA-01", "tier": "tier_4_acceleration", "status": "present", "confidence": 0.95},
+        "TP-02": {"id": "TP-02", "tier": "tier_5_technical", "status": "present", "confidence": 0.95},
+    }
+    snap = score_indicators(
+        session["indicators"],
+        assets=assets,
+        risk_profile="high_exposure",
+        covered_tiers=session["covered_tiers"],
+    )
+    assert max(snap["posteriors"].values()) >= 0.92
+    assert select_next_probe(session, snap, assets) is None
+
+    # If an urgent technical probe (priority >= 35) is pending, do not stop early.
+    session["pending_followup_probes"] = ["PROBE_TP_DEVICES"]
+    probe = select_next_probe(session, snap, assets)
+    assert probe is not None
+    assert probe["probe_id"] == "PROBE_TP_DEVICES"

@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -176,6 +177,16 @@ def validate_safe_path(
         raise ValidationError(
             "Relative parent traversal ('..') is prohibited in file paths."
         )
+    if candidate.is_symlink():
+        raise ValidationError(
+            f"Symbolic links are prohibited in file paths: {candidate}"
+        )
+    if not candidate.is_absolute():
+        for parent in candidate.parents:
+            if parent != Path(".") and parent.is_symlink():
+                raise ValidationError(
+                    f"Symbolic links are prohibited in file paths: {parent}"
+                )
 
     resolved = candidate.resolve()
 
@@ -203,13 +214,23 @@ def secure_purge_file(raw_path: str | Path) -> dict[str, object]:
     if not target.is_file():
         raise SessionError(f"Target path is not a regular file: {target}")
 
+    open_flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     try:
-        file_size = target.stat().st_size
-        with target.open("r+b") as handle:
-            if file_size > 0:
-                handle.write(b"\x00" * file_size)
-                handle.flush()
-                os.fsync(handle.fileno())
+        fd = os.open(target, open_flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise SessionError(f"Target path is not a regular file: {target}")
+            file_size = st.st_size
+            with os.fdopen(fd, "r+b") as handle:
+                fd = -1
+                if file_size > 0:
+                    handle.write(b"\x00" * file_size)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+        finally:
+            if fd >= 0:
+                os.close(fd)
         target.unlink()
     except OSError as exc:
         raise SessionError(f"Failed to securely purge session file: {exc}") from exc

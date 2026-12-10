@@ -92,3 +92,28 @@ def test_invalid_risk_profile_raises_validation_error() -> None:
     assets = load_and_validate_assets()
     with pytest.raises(ValidationError):
         score_indicators({}, assets, risk_profile="invalid_profile")
+
+
+def test_bayesian_rejects_nan_inf_bool_and_out_of_range_confidence() -> None:
+    assets = load_and_validate_assets()
+    for bad_conf in (float("nan"), float("inf"), float("-inf"), 5.0, -0.1, True, "0.9"):
+        with pytest.raises(ValidationError):
+            score_indicators(
+                {"AV-01": {"id": "AV-01", "status": "present", "confidence": bad_conf}},
+                assets,
+            )
+
+    with pytest.raises(ValidationError):
+        score_indicators(
+            {"AV-01": {"id": "AV-01", "status": "bogus", "confidence": 0.9}},
+            assets,
+        )
+
+    # Zero-confidence entries must be ignored consistently across counts and tier breakdown.
+    zero = score_indicators(
+        {"AV-01": {"id": "AV-01", "status": "present", "confidence": 0.0}},
+        assets,
+    )
+    assert zero["indicators_summary"]["present_count"] == 0
+    for tb in zero["tier_breakdown"]:
+        assert tb["active_indicators"] == []

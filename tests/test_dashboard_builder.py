@@ -5,6 +5,7 @@ OPSEC scrubbing, and Python-vs-JS engine parity across all synthetic scenarios.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -13,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
+from scripts import build_dashboard
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BUILDER_CLI = PROJECT_ROOT / "scripts" / "build_dashboard.py"
@@ -41,12 +44,21 @@ def _extract_embedded_bundle(html: str) -> dict[str, Any]:
     return json.loads(raw)
 
 
-def _run_py(script: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
+def _run_py(
+    script: Path,
+    args: list[str],
+    env_overrides: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    if env_overrides:
+        env.update(env_overrides)
     return subprocess.run(
         [sys.executable, str(script), *args],
         cwd=str(PROJECT_ROOT),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        env=env,
         check=False,
     )
 
@@ -254,6 +266,7 @@ process.stdout.write(JSON.stringify(out));
         ["node", str(harness_file), str(catalog_file), str(FIXTURES_PATH)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     assert node_proc.returncode == 0, node_proc.stderr
@@ -292,3 +305,233 @@ process.stdout.write(JSON.stringify(out));
             js_dump = json.dumps(js_rep)
             for token in sc["forbidden_output_tokens"]:
                 assert token not in js_dump, f"JS engine leaked OPSEC token: {token}"
+
+
+def test_dashboard_html_escapes_script_breakout_and_enforces_xss_and_runtime_guards(
+    tmp_path: Path,
+) -> None:
+    session_file = tmp_path / "xss_session.json"
+    init_p = _run_py(HONEYPOT_CLI, ["init-session", "--session-file", str(session_file)])
+    assert init_p.returncode == 0, init_p.stderr
+    turn_p = _run_py(
+        HONEYPOT_CLI,
+        [
+            "analyze-turn",
+            "--session-file",
+            str(session_file),
+            "--narrative",
+            "Met at a Geneva hotel lounge <!-- <script>alert(1)</script> --> & tested.",
+        ],
+    )
+    assert turn_p.returncode == 0, turn_p.stderr
+
+    out_html = tmp_path / "xss_dash.html"
+    build_p = _run_py(
+        BUILDER_CLI,
+        ["--session-file", str(session_file), "--output", str(out_html)],
+    )
+    assert build_p.returncode == 0, build_p.stderr
+    html = out_html.read_text(encoding="utf-8")
+
+    # Embedded JSON script must escape HTML-significant characters (<, >, &).
+    script_m = re.search(
+        r'<script id="dashboard-data" type="application/json">(.*?)</script>',
+        html,
+        re.DOTALL,
+    )
+    assert script_m is not None
+    raw_json_block = script_m.group(1)
+    assert "<!--" not in raw_json_block
+    assert "<script>" not in raw_json_block
+    assert "</script>" not in raw_json_block
+    bundle = json.loads(raw_json_block)
+
+    # Verify exact impact_spread parity between report.top_drivers and all_drivers.
+    for ds in bundle["datasets"]:
+        all_by_id = {d["id"]: d["impact_spread"] for d in ds["all_drivers"]}
+        for drv in ds["report"]["top_drivers"]:
+            assert drv["impact_spread"] == all_by_id[drv["id"]]
+
+    # Verify template and pre-built dashboard.html security/runtime invariants.
+    for html_path in (
+        PROJECT_ROOT / "assets" / "dashboard_template.html",
+        PROJECT_ROOT / "dashboard.html",
+    ):
+        src = html_path.read_text(encoding="utf-8")
+        assert "fonts.googleapis.com" not in src
+        assert 'glCanvas.getContext("2d")' not in src
+        assert "webglcontextlost" in src
+        assert "renderTurnLog();" not in src
+        assert "renderTurnLog(getActiveDataset())" in src
+        assert "resolved.origin !== window.location.origin" in src
+
+
+def test_build_dashboard_report_json_validation_and_theme_resilience(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out_html = tmp_path / "bad_out.html"
+
+    for name, payload in (
+        ("list.json", "[]"),
+        ("missing_keys.json", '{"risk_profile": "standard"}'),
+        (
+            "bad_profile.json",
+            json.dumps(
+                {
+                    "risk_profile": "bogus",
+                    "classification": {"id": "tier_1_benign", "label": "x", "posture_summary": "y"},
+                    "confidence": {
+                        "level": "low",
+                        "insufficient_data": True,
+                        "core_tiers_covered": 0,
+                        "core_tiers_total": 5,
+                        "coverage_percent": 0.0,
+                    },
+                    "posteriors": {
+                        "tier_1_benign": 0.9,
+                        "tier_2_commercial_fraud": 0.05,
+                        "tier_3_ci_honeypot": 0.05,
+                    },
+                    "composite_risk_score": 5.0,
+                    "tier_breakdown": [],
+                    "indicators_summary": {
+                        "total_catalog_indicators": 32,
+                        "present_count": 0,
+                        "absent_count": 0,
+                        "unassessed_count": 32,
+                    },
+                    "canary_protocol": {
+                        "recommended": False,
+                        "domain_key": "general_operations",
+                        "domain_label": "General",
+                        "script": "s",
+                        "observation_criteria": "o",
+                        "safety_guardrail": "g",
+                    },
+                    "opsec_metadata": {
+                        "redaction_count": 0,
+                        "turn_count": 0,
+                        "session_purged": False,
+                    },
+                }
+            ),
+        ),
+    ):
+        bad_file = tmp_path / name
+        bad_file.write_text(payload, encoding="utf-8")
+        proc = _run_py(
+            BUILDER_CLI,
+            ["--report-json", str(bad_file), "--output", str(out_html), "--no-scenarios"],
+        )
+        assert proc.returncode == 2, f"{name}: {proc.stderr}"
+        assert json.loads(proc.stderr)["error_type"] == "ValidationError"
+
+    # Conflicting source flags fail closed with exit 2.
+    conflict = _run_py(
+        BUILDER_CLI,
+        [
+            "--session-json",
+            "{}",
+            "--report-json",
+            str(tmp_path / "list.json"),
+            "--output",
+            str(out_html),
+        ],
+    )
+    assert conflict.returncode == 2
+
+    # Invalid HONEYPOT_SKILL_LOG_LEVEL fails closed with exit 2.
+    bad_env = _run_py(
+        BUILDER_CLI,
+        ["--output", str(out_html)],
+        env_overrides={"HONEYPOT_SKILL_LOG_LEVEL": "BASIC_FORMAT"},
+    )
+    assert bad_env.returncode == 2
+    assert json.loads(bad_env.stderr)["error_type"] == "ValidationError"
+
+    # detect_system_theme must not crash when Path.home() raises RuntimeError.
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(
+        build_dashboard.subprocess,
+        "run",
+        lambda *a, **kw: (_ for _ in ()).throw(OSError("no gsettings")),
+    )
+    monkeypatch.setattr(
+        build_dashboard.Path,
+        "home",
+        staticmethod(lambda: (_ for _ in ()).throw(RuntimeError("no home"))),
+    )
+    assert build_dashboard.detect_system_theme() == "light"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js runtime not available")
+def test_js_engine_unicode_sanitization_evidence_redaction_and_escaping(
+    tmp_path: Path,
+) -> None:
+    tpl = (PROJECT_ROOT / "assets" / "dashboard_template.html").read_text(encoding="utf-8")
+    engine_m = re.search(
+        r"(/\* =+\s*1\. DETERMINISTIC IN-BROWSER DIAGNOSTIC ENGINE.*?window\.HoneypotEngine = \{.*?\};)",
+        tpl,
+        re.DOTALL,
+    )
+    escape_m = re.search(r"(function escapeHtml\(str\)\s*\{.*?\n    \})", tpl, re.DOTALL)
+    assert engine_m is not None and escape_m is not None
+
+    bundle = build_dashboard.build_dashboard_bundle(include_reference_scenarios=False, session=build_dashboard.create_session())
+    cat_file = tmp_path / "cat.json"
+    cat_file.write_text(json.dumps(bundle["catalog"]), encoding="utf-8")
+
+    js_script = tmp_path / "js_regression.js"
+    js_script.write_text(
+        f"""
+const window = {{}};
+{engine_m.group(1)}
+{escape_m.group(1)}
+const fs = require('fs');
+const catalog = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const compiled = window.HoneypotEngine.compileCatalog(catalog);
+
+// 1. Unicode word-boundary redaction matches Python.
+const uni = window.HoneypotEngine.sanitizeText("M\\u00fcller\\u00e4 and M\\u00fcller", ["M\\u00fcller"]);
+if (uni.sanitized_text !== "M\\u00fcller\\u00e4 and [REDACTED_ENTITY]") {{
+  throw new Error("Unicode mismatch: " + uni.sanitized_text);
+}}
+
+// 2. Negative half-value rounding symmetry.
+if (roundTo(-1.00005, 4) !== -1.0001) {{
+  throw new Error("roundTo mismatch: " + roundTo(-1.00005, 4));
+}}
+
+// 3. Structured observation evidence PII sanitization.
+let sess = window.HoneypotEngine.createBrowserSession("standard", ["Avery Placeholder"], compiled);
+const turn = window.HoneypotEngine.processBrowserTurn(sess, "Clean narrative.", [
+  {{ id: "AV-01", status: "present", confidence: 0.9, evidence: "Avery Placeholder emailed secret@example.invalid" }}
+], compiled);
+const ev = turn.session.indicators["AV-01"].evidence_excerpt;
+if (ev.includes("Avery Placeholder") || ev.includes("secret@example.invalid")) {{
+  throw new Error("JS evidence PII leak: " + ev);
+}}
+if (turn.turn_analysis.redactions_applied < 2) {{
+  throw new Error("JS observation redactions not counted");
+}}
+
+// 4. escapeHtml escapes single quotes and preserves falsy 0 / false.
+if (escapeHtml("a'b\\"c<d>e&f") !== "a&#39;b&quot;c&lt;d&gt;e&amp;f") {{
+  throw new Error("escapeHtml quote/entity failure");
+}}
+if (escapeHtml(0) !== "0" || escapeHtml(false) !== "false") {{
+  throw new Error("escapeHtml falsy failure");
+}}
+process.stdout.write("OK");
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        ["node", str(js_script), str(cat_file)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == "OK"

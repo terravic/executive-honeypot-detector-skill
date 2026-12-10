@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from scripts.taxonomy_engine import (
     EXPECTED_INDICATOR_COUNT,
     extract_indicators,
     load_and_validate_assets,
+    validate_structured_observations,
 )
 
 
@@ -86,3 +88,109 @@ def test_extract_indicators_flags_conflicts_and_rejects_bad_observations() -> No
     )
     assert res["merged_indicators"]["AV-01"]["status"] == "absent"
     assert res["merged_indicators"]["AV-01"]["conflict_flagged"] is True
+
+
+def test_extract_indicators_sanitizes_structured_observation_evidence() -> None:
+    assets = load_and_validate_assets()
+    res = extract_indicators(
+        "Neutral baseline context.",
+        assets,
+        structured_observations=[
+            {
+                "id": "AV-01",
+                "status": "present",
+                "confidence": 0.9,
+                "evidence": (
+                    "Avery Placeholder from Apex Corp emailed secret@example.invalid "
+                    "and called 555-0199 from 192.0.2.42."
+                ),
+            }
+        ],
+        sensitive_terms=["Avery Placeholder", "Apex Corp"],
+    )
+    excerpt = res["merged_indicators"]["AV-01"]["evidence_excerpt"]
+    for forbidden in (
+        "Avery Placeholder",
+        "Apex Corp",
+        "secret@example.invalid",
+        "555-0199",
+        "192.0.2.42",
+    ):
+        assert forbidden not in excerpt
+    assert "[REDACTED_ENTITY]" in excerpt
+    assert "[REDACTED_EMAIL]" in excerpt
+
+
+def test_validate_structured_observations_rejects_booleans_nan_and_duplicates() -> None:
+    assets = load_and_validate_assets()
+    bad_payloads = [
+        [{"id": "AV-01", "status": "present", "confidence": True}],
+        [{"id": "AV-01", "status": "present", "confidence": float("nan")}],
+        [{"id": "AV-01", "status": "present", "confidence": float("inf")}],
+        [{"id": "AV-01", "status": "present", "evidence": ["not", "a", "string"]}],
+        [
+            {"id": "AV-01", "status": "present", "confidence": 0.9},
+            {"id": "AV-01", "status": "absent", "confidence": 0.9},
+        ],
+    ]
+    for payload in bad_payloads:
+        with pytest.raises(ValidationError):
+            validate_structured_observations(payload, assets.indicators_by_id)
+
+
+def test_load_and_validate_assets_enforces_executor_parity(tmp_path: Path) -> None:
+    assets = load_and_validate_assets()
+
+    def _write_assets(
+        subdir: str,
+        tax_override: dict | None = None,
+        probes_override: dict | None = None,
+        template_text: str | None = None,
+    ) -> Path:
+        d = tmp_path / subdir
+        d.mkdir()
+        (d / "indicators_taxonomy.json").write_text(
+            json.dumps(tax_override if tax_override is not None else assets.taxonomy),
+            encoding="utf-8",
+        )
+        (d / "probes_and_countermeasures.json").write_text(
+            json.dumps(
+                probes_override if probes_override is not None else assets.probes_config
+            ),
+            encoding="utf-8",
+        )
+        (d / "report_template.md").write_text(
+            template_text if template_text is not None else assets.report_template,
+            encoding="utf-8",
+        )
+        return d
+
+    no_hyps = json.loads(json.dumps(assets.taxonomy))
+    no_hyps.pop("hypotheses")
+    with pytest.raises(TaxonomyError):
+        load_and_validate_assets(_write_assets("no_hyps", tax_override=no_hyps))
+
+    for key in ("inception_prompt", "canary_protocols", "legal_disclaimer"):
+        bad_probes = json.loads(json.dumps(assets.probes_config))
+        bad_probes.pop(key)
+        with pytest.raises(TaxonomyError):
+            load_and_validate_assets(_write_assets(f"no_{key}", probes_override=bad_probes))
+
+    with pytest.raises(TaxonomyError):
+        load_and_validate_assets(
+            _write_assets("bad_tpl", template_text="Broken {unknown_field} placeholder")
+        )
+
+
+def test_extract_indicators_redos_latency_and_bounded_patterns() -> None:
+    assets = load_and_validate_assets()
+    for ind in assets.taxonomy["indicators"]:
+        for key in ("positive_patterns", "negation_patterns"):
+            for pat in ind.get(key, []):
+                assert ".*" not in pat and ".+" not in pat, f"Unbounded wildcard in {ind['id']}"
+
+    adversarial_20k = ("conference " * 1818)[:20000]
+    t0 = time.perf_counter()
+    extract_indicators(adversarial_20k, assets)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.35, f"20KB repeated-keyword extraction took {elapsed:.3f}s"

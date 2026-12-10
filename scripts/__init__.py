@@ -41,6 +41,14 @@ class SessionError(SkillError):
     exit_code: int = 2
 
 
+_VALID_LOG_LEVELS: dict[str, int] = {
+    "DEBUG": logging.DEBUG,
+    "INFO": logging.INFO,
+    "WARNING": logging.WARNING,
+    "ERROR": logging.ERROR,
+}
+
+
 def get_assets_dir(override: str | Path | None = None) -> Path:
     """Resolve the declarative assets directory path.
 
@@ -50,17 +58,38 @@ def get_assets_dir(override: str | Path | None = None) -> Path:
     3. Default <project_root>/assets directory.
     """
     if override is not None:
-        return Path(override).resolve()
-    env_val = os.environ.get(ENV_ASSETS_DIR)
-    if env_val:
-        return Path(env_val).resolve()
+        raw = str(override).strip()
+        if not raw:
+            raise ValidationError("--assets-dir override must not be empty.")
+        return Path(raw).expanduser().resolve()
+    if ENV_ASSETS_DIR in os.environ:
+        env_val = os.environ[ENV_ASSETS_DIR].strip()
+        if not env_val:
+            raise ValidationError(
+                f"Environment variable {ENV_ASSETS_DIR} is set but empty."
+            )
+        return Path(env_val).expanduser().resolve()
     return (PROJECT_ROOT / "assets").resolve()
 
 
 def configure_logging(level_override: str | None = None) -> logging.Logger:
     """Configure package logging to stderr so stdout remains clean JSON."""
-    raw_level = (level_override or os.environ.get(ENV_LOG_LEVEL) or "WARNING").upper()
-    numeric_level = getattr(logging, raw_level, logging.WARNING)
+    if level_override is not None:
+        raw_level = level_override.strip().upper()
+        source = "--log-level"
+    elif ENV_LOG_LEVEL in os.environ:
+        raw_level = os.environ[ENV_LOG_LEVEL].strip().upper()
+        source = ENV_LOG_LEVEL
+    else:
+        raw_level = "WARNING"
+        source = "default"
+
+    if raw_level not in _VALID_LOG_LEVELS:
+        raise ValidationError(
+            f"Invalid log level {raw_level!r} from {source}; "
+            f"expected one of {sorted(_VALID_LOG_LEVELS)}."
+        )
+    numeric_level = _VALID_LOG_LEVELS[raw_level]
 
     logger = logging.getLogger("honeypot_skill")
     logger.setLevel(numeric_level)

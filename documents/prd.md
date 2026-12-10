@@ -130,7 +130,7 @@ The skill enforces a separation between conversational orchestration (handled by
 | `README.md` | Setup, local CLI instructions, dashboard build commands, directory tree, and non-technical dual-workflow user guide | Relative paths from project root |
 | `dashboard.html` | Pre-built standalone offline interactive HTML dashboard containing default synthetic scenarios and the in-browser engine | Built deterministically by `scripts/build_dashboard.py` |
 | `requirements.txt` | Test and frontmatter validation dependencies (`PyYAML`, `pytest`) | Core `scripts/` use Python 3.10+ standard library only |
-| `assets/dashboard_template.html` | Self-contained HTML/CSS/JS dashboard template embedding the client-side engine, WebGL + software 3D renderer, and theme controller | Pure ASCII source with single `{{DASHBOARD_DATA_JSON}}` injection marker |
+| `assets/dashboard_template.html` | Self-contained HTML/CSS/JS dashboard template embedding the client-side engine, WebGL + software 3D renderer, and theme controller | Pure ASCII source with single `__DASHBOARD_DATA_JSON__` injection marker |
 | `assets/indicators_taxonomy.json` | 32 weighted CI and commercial fraud indicators, regex patterns, negation phrases, and baseline priors | Validated by `taxonomy_engine.load_and_validate_assets` |
 | `assets/probes_and_countermeasures.json` | Adaptive baseline/follow-up probes, dynamic escalation rules, countermeasures, and domain-tailored Canary playbooks | Shared identically by Python backend and browser JS engine |
 | `assets/report_template.md` | Structured Markdown executive diagnostic report template | Rendered by `scripts/report_generator.py` |
@@ -163,7 +163,7 @@ The skill enforces a separation between conversational orchestration (handled by
 | Executive Narrative Turn | CLI `--narrative` string, `--narrative-file` UTF-8 text, or browser interview input | Must be non-empty after whitespace trimming; maximum length 20,000 characters; sanitized immediately before pattern analysis or logging. |
 | Structured Observations | Optional `--observations-json` JSON array or browser quick-confirm toggle pills | Each item must contain valid `id` (present in the 32-indicator catalog), `status` in `{"present", "absent", "unknown"}`, and optional `confidence` float in `(0.0, 1.0]`. |
 | Session State | `--session-json` string, `--session-file` path, or browser `Load JSON` file upload | Must match `assets/schemas/session_schema.json`; required keys `schema_version`, `session_id`, `stage`, `risk_profile`, `indicators`, `asked_probe_ids`, `covered_tiers`. |
-| Finalized Report JSON | `build_dashboard.py --report-json` or browser `Load JSON` file upload | Must match `assets/schemas/report_schema.json`; required keys `classification`, `posteriors`, `composite_risk_score`, `tier_breakdown`, `key_drivers`. |
+| Finalized Report JSON | `build_dashboard.py --report-json` or browser `Load JSON` file upload | Must match `assets/schemas/report_schema.json`; required keys `classification`, `posteriors`, `composite_risk_score`, `tier_breakdown`, `top_drivers`. |
 | Sensitive Terms List | Optional `--sensitive-terms` strings during `init-session` or browser interview setup | Stored only as normalized redaction matchers in ephemeral session state (or volatile browser RAM) and masked in all stored excerpts and rendered reports. |
 | Risk Profile | `--risk-profile` enum: `standard` or `high_exposure` | Determines Bayesian baseline prior probabilities; defaults to `standard`. |
 

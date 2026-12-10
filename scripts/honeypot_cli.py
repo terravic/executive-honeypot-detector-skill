@@ -30,13 +30,14 @@ from scripts.interview_engine import (
 from scripts.report_generator import generate_report
 from scripts.sanitizer import secure_purge_file, validate_safe_path
 from scripts.taxonomy_engine import (
+    LoadedAssets,
     load_and_validate_assets,
     validate_structured_observations,
 )
 
 
 def _emit_json(payload: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+    sys.stdout.write(json.dumps(payload, indent=2, allow_nan=False) + "\n")
 
 
 def _emit_error(error_type: str, message: str) -> None:
@@ -62,11 +63,20 @@ def _parse_json_arg(raw: str | None, field_name: str) -> Any:
         raise ValidationError(f"Invalid JSON passed to {field_name}: {exc}") from exc
 
 
-def _load_session_from_args(args: argparse.Namespace) -> dict[str, Any]:
-    if getattr(args, "session_file", None):
-        return load_session_from_file(args.session_file)
-    if getattr(args, "session_json", None):
-        return load_session_from_json(args.session_json)
+def _load_session_from_args(
+    args: argparse.Namespace,
+    assets: LoadedAssets | None = None,
+) -> dict[str, Any]:
+    has_file = getattr(args, "session_file", None) is not None
+    has_json = getattr(args, "session_json", None) is not None
+    if has_file and has_json:
+        raise ValidationError(
+            "Provide either --session-file or --session-json, not both."
+        )
+    if has_file:
+        return load_session_from_file(args.session_file, assets=assets)
+    if has_json:
+        return load_session_from_json(args.session_json, assets=assets)
     raise ValidationError(
         "Either --session-file or --session-json must be provided."
     )
@@ -102,7 +112,7 @@ def _cmd_init_session(args: argparse.Namespace) -> int:
     )
 
     saved_path: str | None = None
-    if args.session_file:
+    if args.session_file is not None:
         path = save_session_to_file(session, args.session_file)
         saved_path = str(path)
 
@@ -119,15 +129,17 @@ def _cmd_init_session(args: argparse.Namespace) -> int:
 
 def _cmd_analyze_turn(args: argparse.Namespace) -> int:
     assets = load_and_validate_assets(args.assets_dir)
-    session = _load_session_from_args(args)
+    session = _load_session_from_args(args, assets=assets)
 
+    if args.narrative is not None and args.narrative_file is not None:
+        raise ValidationError("Provide either --narrative or --narrative-file, not both.")
     if args.narrative is not None:
         narrative_text = args.narrative
     elif args.narrative_file is not None:
         narrative_path = validate_safe_path(args.narrative_file, must_exist=True)
         try:
             narrative_text = narrative_path.read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise ValidationError(
                 f"Unable to read narrative file ({narrative_path}): {exc}"
             ) from exc
@@ -144,7 +156,7 @@ def _cmd_analyze_turn(args: argparse.Namespace) -> int:
         assets=assets,
     )
 
-    if args.session_file:
+    if args.session_file is not None:
         save_session_to_file(result["session"], args.session_file)
 
     _emit_json(
@@ -162,12 +174,18 @@ def _cmd_analyze_turn(args: argparse.Namespace) -> int:
 
 def _cmd_score(args: argparse.Namespace) -> int:
     assets = load_and_validate_assets(args.assets_dir)
-    if args.session_file or args.session_json:
-        session = _load_session_from_args(args)
+    has_session = args.session_file is not None or args.session_json is not None
+    has_obs = args.observations_json is not None
+    if has_session and has_obs:
+        raise ValidationError(
+            "Provide either --observations-json or a session (--session-file/--session-json), not both."
+        )
+    if has_session:
+        session = _load_session_from_args(args, assets=assets)
         indicator_states = session.get("indicators", {})
         risk_profile = args.risk_profile or session.get("risk_profile", "standard")
         covered_tiers = session.get("covered_tiers", [])
-    elif args.observations_json:
+    elif has_obs:
         obs_raw = _parse_json_arg(args.observations_json, "--observations-json")
         validated = validate_structured_observations(obs_raw, assets.indicators_by_id)
         indicator_states = {
@@ -181,7 +199,13 @@ def _cmd_score(args: argparse.Namespace) -> int:
             for item in validated
         }
         risk_profile = args.risk_profile or "standard"
-        covered_tiers = sorted({v["tier"] for v in indicator_states.values()})
+        covered_tiers = sorted(
+            {
+                v["tier"]
+                for v in indicator_states.values()
+                if v["status"] in {"present", "absent"}
+            }
+        )
     else:
         raise ValidationError(
             "Provide --observations-json, --session-file, or --session-json."
@@ -198,39 +222,52 @@ def _cmd_score(args: argparse.Namespace) -> int:
 
 
 def _cmd_generate_report(args: argparse.Namespace) -> int:
+    if args.purge_session and args.session_file is None:
+        raise ValidationError("--purge-session requires --session-file.")
+
+    md_path = (
+        validate_safe_path(args.output_md, must_exist=False)
+        if args.output_md is not None
+        else None
+    )
+    json_path = (
+        validate_safe_path(args.output_json, must_exist=False)
+        if args.output_json is not None
+        else None
+    )
+
     assets = load_and_validate_assets(args.assets_dir)
-    session = _load_session_from_args(args)
+    session = _load_session_from_args(args, assets=assets)
 
-    purged = False
-    purge_details: dict[str, Any] | None = None
-
-    # Render report before purging so report metadata reflects purge accurately.
-    will_purge = bool(args.purge_session and args.session_file)
+    # Render and validate report in memory before touching disk or purging session.
     report_bundle = generate_report(
         session=session,
         assets=assets,
-        session_purged=will_purge,
+        session_purged=False,
     )
 
-    if args.output_md:
-        md_path = validate_safe_path(args.output_md, must_exist=False)
-        md_path.parent.mkdir(parents=True, exist_ok=True)
-        md_path.write_text(report_bundle["report_markdown"], encoding="utf-8")
-
-    if args.output_json:
-        json_path = validate_safe_path(args.output_json, must_exist=False)
-        json_path.parent.mkdir(parents=True, exist_ok=True)
-        json_path.write_text(
-            json.dumps(report_bundle["report_json"], indent=2),
-            encoding="utf-8",
-        )
-
-    if will_purge:
+    purged = False
+    purge_details: dict[str, Any] | None = None
+    if args.purge_session:
         purge_details = secure_purge_file(args.session_file)
         purged = True
-    elif args.session_file:
+        report_bundle["report_json"]["opsec_metadata"]["session_purged"] = True
+    elif args.session_file is not None:
         session["stage"] = "completed"
         save_session_to_file(session, args.session_file)
+
+    try:
+        if md_path is not None:
+            md_path.parent.mkdir(parents=True, exist_ok=True)
+            md_path.write_text(report_bundle["report_markdown"], encoding="utf-8")
+        if json_path is not None:
+            json_path.parent.mkdir(parents=True, exist_ok=True)
+            json_path.write_text(
+                json.dumps(report_bundle["report_json"], indent=2, allow_nan=False),
+                encoding="utf-8",
+            )
+    except OSError as exc:
+        raise SessionError(f"Failed to write report output file: {exc}") from exc
 
     _emit_json(
         {
@@ -361,9 +398,8 @@ def main(argv: list[str] | None = None) -> int:
         # Preserve standard argparse exit code (2 on CLI syntax errors, 0 on --help).
         return int(exc.code) if isinstance(exc.code, int) else 2
 
-    configure_logging(args.log_level)
-
     try:
+        configure_logging(args.log_level)
         return int(args.handler(args))
     except SkillError as exc:
         _emit_error(type(exc).__name__, str(exc))

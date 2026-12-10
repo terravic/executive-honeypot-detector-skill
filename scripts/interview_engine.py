@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -93,7 +94,13 @@ def create_session(
     return session
 
 
-def validate_session_dict(data: Any) -> dict[str, Any]:
+_DEFAULT_RISK_PROFILES = frozenset({"standard", "high_exposure"})
+
+
+def validate_session_dict(
+    data: Any,
+    assets: LoadedAssets | None = None,
+) -> dict[str, Any]:
     """Verify structural integrity of a loaded ephemeral session dictionary."""
     if not isinstance(data, dict):
         raise SessionError("Session payload must be a JSON object.")
@@ -102,6 +109,23 @@ def validate_session_dict(data: Any) -> dict[str, Any]:
         raise SessionError(
             f"Session payload missing required keys: {sorted(missing)}."
         )
+    for str_field in (
+        "schema_version",
+        "session_id",
+        "created_at",
+        "updated_at",
+        "inferred_canary_domain",
+    ):
+        val = data.get(str_field)
+        if not isinstance(val, str) or not val.strip():
+            raise SessionError(
+                f"Session field '{str_field}' must be a non-empty string."
+            )
+    if "last_probe_tier" in data and data["last_probe_tier"] is not None:
+        if not isinstance(data["last_probe_tier"], str):
+            raise SessionError(
+                "Session field 'last_probe_tier' must be a string or null."
+            )
     if data.get("stage") not in {
         "inception",
         "probing",
@@ -109,32 +133,96 @@ def validate_session_dict(data: Any) -> dict[str, Any]:
         "completed",
     }:
         raise SessionError(f"Invalid session stage: {data.get('stage')!r}.")
-    if not isinstance(data.get("indicators"), dict):
+
+    allowed_profiles = (
+        set(assets.taxonomy["prior_profiles"].keys())
+        if assets is not None
+        else _DEFAULT_RISK_PROFILES
+    )
+    risk_profile = data.get("risk_profile")
+    if not isinstance(risk_profile, str) or risk_profile not in allowed_profiles:
+        raise SessionError(
+            f"Invalid session risk_profile: {risk_profile!r}. "
+            f"Allowed: {sorted(allowed_profiles)}."
+        )
+
+    for int_field in ("turn_count", "redaction_count"):
+        val = data.get(int_field)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise SessionError(
+                f"Session field '{int_field}' must be a non-negative integer."
+            )
+
+    for list_field in (
+        "asked_probe_ids",
+        "covered_tiers",
+        "pending_followup_probes",
+        "dynamic_rules_triggered",
+    ):
+        val = data.get(list_field)
+        if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+            raise SessionError(
+                f"Session field '{list_field}' must be a list of strings."
+            )
+
+    if "sensitive_terms" in data:
+        terms = data["sensitive_terms"]
+        if not isinstance(terms, list) or not all(isinstance(x, str) for x in terms):
+            raise SessionError("Session field 'sensitive_terms' must be a list of strings.")
+
+    if "turn_history" in data:
+        history = data["turn_history"]
+        if not isinstance(history, list) or not all(isinstance(x, dict) for x in history):
+            raise SessionError("Session field 'turn_history' must be a list of objects.")
+
+    indicators = data.get("indicators")
+    if not isinstance(indicators, dict):
         raise SessionError("Session field 'indicators' must be a JSON object.")
-    if not isinstance(data.get("asked_probe_ids"), list):
-        raise SessionError("Session field 'asked_probe_ids' must be a list.")
-    if not isinstance(data.get("covered_tiers"), list):
-        raise SessionError("Session field 'covered_tiers' must be a list.")
+    for ind_id, rec in indicators.items():
+        if not isinstance(rec, dict):
+            raise SessionError(f"Session indicator '{ind_id}' must be a JSON object.")
+        status = rec.get("status")
+        if status not in {"present", "absent", "unknown"}:
+            raise SessionError(
+                f"Session indicator '{ind_id}' has invalid status {status!r}."
+            )
+        raw_conf = rec.get("confidence", 0.0)
+        if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
+            raise SessionError(
+                f"Session indicator '{ind_id}' confidence must be numeric."
+            )
+        conf = float(raw_conf)
+        if not math.isfinite(conf) or conf < 0.0 or conf > 1.0:
+            raise SessionError(
+                f"Session indicator '{ind_id}' confidence={conf} must be in [0.0, 1.0]."
+            )
+
     return data
 
 
-def load_session_from_file(path: str | Path) -> dict[str, Any]:
+def load_session_from_file(
+    path: str | Path,
+    assets: LoadedAssets | None = None,
+) -> dict[str, Any]:
     """Load and validate an ephemeral session JSON file."""
     target = validate_safe_path(path, must_exist=True)
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SessionError(f"Failed to read or parse session file ({target}): {exc}") from exc
-    return validate_session_dict(raw)
+    return validate_session_dict(raw, assets=assets)
 
 
-def load_session_from_json(raw_json: str) -> dict[str, Any]:
+def load_session_from_json(
+    raw_json: str,
+    assets: LoadedAssets | None = None,
+) -> dict[str, Any]:
     """Parse and validate a session JSON string."""
     try:
         raw = json.loads(raw_json)
     except json.JSONDecodeError as exc:
         raise SessionError(f"Corrupted session JSON string: {exc}") from exc
-    return validate_session_dict(raw)
+    return validate_session_dict(raw, assets=assets)
 
 
 def save_session_to_file(session: dict[str, Any], path: str | Path) -> Path:
@@ -142,7 +230,9 @@ def save_session_to_file(session: dict[str, Any], path: str | Path) -> Path:
     target = validate_safe_path(path, must_exist=False)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(session, indent=2), encoding="utf-8")
+        target.write_text(
+            json.dumps(session, indent=2, allow_nan=False), encoding="utf-8"
+        )
     except OSError as exc:
         raise SessionError(f"Failed to write session file ({target}): {exc}") from exc
     return target
@@ -202,7 +292,7 @@ def select_next_probe(
 
     if not uncovered_all_tiers and not urgent_pending:
         return None
-    if core_covered >= 4 and max_post >= 0.92 and not urgent_pending and not uncovered_all_tiers:
+    if core_covered >= 4 and max_post >= 0.92 and not urgent_pending:
         return None
 
     # First select from pending follow-ups if tier has not exceeded breadth cap.
@@ -256,22 +346,38 @@ def process_turn(
 ) -> dict[str, Any]:
     """Ingest one sanitized executive turn, update risk scores, and select next probe."""
     loaded = assets or load_and_validate_assets()
-    validated_session = validate_session_dict(session)
+    validated_session = validate_session_dict(session, assets=loaded)
     cleaned_input = validate_narrative(narrative)
+    sensitive_terms = validated_session.get("sensitive_terms", [])
 
-    san_res = sanitize_text(
-        cleaned_input,
-        sensitive_terms=validated_session.get("sensitive_terms", []),
-    )
+    san_res = sanitize_text(cleaned_input, sensitive_terms=sensitive_terms)
+    obs_redactions = 0
+    merged_categories = dict(san_res.redacted_categories)
+    sanitized_observations: list[dict[str, Any]] | None = None
+    if structured_observations is not None:
+        if not isinstance(structured_observations, list):
+            raise ValidationError("observations payload must be a JSON array.")
+        sanitized_observations = []
+        for entry in structured_observations:
+            if isinstance(entry, dict) and isinstance(entry.get("evidence"), str) and entry["evidence"]:
+                ev_san = sanitize_text(entry["evidence"], sensitive_terms=sensitive_terms)
+                obs_redactions += ev_san.redaction_count
+                for k, v in ev_san.redacted_categories.items():
+                    merged_categories[k] = merged_categories.get(k, 0) + v
+                entry = {**entry, "evidence": ev_san.sanitized_text}
+            sanitized_observations.append(entry)
+
+    total_redactions = san_res.redaction_count + obs_redactions
 
     extraction = extract_indicators(
         sanitized_text=san_res.sanitized_text,
         assets=loaded,
-        structured_observations=structured_observations,
+        structured_observations=sanitized_observations,
         existing_indicators=validated_session.get("indicators", {}),
         previous_canary_domain=validated_session.get(
             "inferred_canary_domain", "general_operations"
         ),
+        sensitive_terms=sensitive_terms,
     )
 
     # Update session coverage: include tiers matched in this turn AND the tier of the
@@ -303,7 +409,7 @@ def process_turn(
 
     validated_session["turn_count"] = int(validated_session.get("turn_count", 0)) + 1
     validated_session["redaction_count"] = (
-        int(validated_session.get("redaction_count", 0)) + san_res.redaction_count
+        int(validated_session.get("redaction_count", 0)) + total_redactions
     )
     validated_session["updated_at"] = _utc_now()
     validated_session["covered_tiers"] = sorted(covered)
@@ -319,7 +425,7 @@ def process_turn(
             "timestamp": validated_session["updated_at"],
             "sanitized_excerpt": make_safe_excerpt(san_res.sanitized_text),
             "matched_indicator_ids": [m["id"] for m in extraction["turn_matches"]],
-            "redactions_in_turn": san_res.redaction_count,
+            "redactions_in_turn": total_redactions,
         }
     )
     validated_session["turn_history"] = turn_history
@@ -350,8 +456,8 @@ def process_turn(
         "turn_analysis": {
             "turn": validated_session["turn_count"],
             "sanitized_excerpt": make_safe_excerpt(san_res.sanitized_text),
-            "redactions_applied": san_res.redaction_count,
-            "redacted_categories": san_res.redacted_categories,
+            "redactions_applied": total_redactions,
+            "redacted_categories": merged_categories,
             "matched_indicators": extraction["turn_matches"],
             "triggered_dynamic_rules": [
                 {

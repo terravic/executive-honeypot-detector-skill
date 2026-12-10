@@ -97,3 +97,46 @@ def test_make_safe_excerpt_truncates_cleanly() -> None:
     excerpt = make_safe_excerpt(text, max_chars=50)
     assert len(excerpt) <= 50
     assert excerpt.endswith("...")
+
+
+def test_validate_safe_path_rejects_symlinks_and_relative_symlink_parents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    victim = outside_dir / "victim.txt"
+    victim.write_text("sensitive", encoding="utf-8")
+
+    live_link = tmp_path / "live_link.json"
+    live_link.symlink_to(victim)
+    with pytest.raises(ValidationError):
+        validate_safe_path(live_link, must_exist=True)
+
+    dangling_link = tmp_path / "dangling_link.json"
+    dangling_link.symlink_to(tmp_path / "missing_target.json")
+    with pytest.raises(ValidationError):
+        validate_safe_path(dangling_link, must_exist=False)
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    dir_link = work_dir / "linked_dir"
+    dir_link.symlink_to(outside_dir)
+    monkeypatch.chdir(work_dir)
+    with pytest.raises(ValidationError):
+        validate_safe_path("linked_dir/victim.txt", must_exist=True)
+
+
+def test_secure_purge_file_refuses_symlink_without_touching_target(
+    tmp_path: Path,
+) -> None:
+    victim = tmp_path / "victim_outside.txt"
+    victim.write_text("DO_NOT_DESTROY", encoding="utf-8")
+    link = tmp_path / "session_link.json"
+    link.symlink_to(victim)
+
+    with pytest.raises(ValidationError):
+        secure_purge_file(link)
+
+    assert victim.exists()
+    assert victim.read_text(encoding="utf-8") == "DO_NOT_DESTROY"
+    assert link.is_symlink()

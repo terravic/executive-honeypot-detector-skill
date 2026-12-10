@@ -23,13 +23,21 @@ _ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(_ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(_ROOT_DIR))
 
-from scripts import PROJECT_ROOT, SkillError, ValidationError, configure_logging, get_assets_dir
+from scripts import (
+    PROJECT_ROOT,
+    SessionError,
+    SkillError,
+    ValidationError,
+    configure_logging,
+    get_assets_dir,
+)
 from scripts.bayesian_scorer import _effective_likelihood, score_indicators
 from scripts.interview_engine import (
     create_session,
     load_session_from_file,
     load_session_from_json,
     process_turn,
+    validate_session_dict,
 )
 from scripts.report_generator import generate_report
 from scripts.sanitizer import sanitize_text, validate_safe_path
@@ -54,6 +62,8 @@ def detect_system_theme() -> str:
                 ["defaults", "read", "-g", "AppleInterfaceStyle"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=1.5,
                 check=False,
             )
@@ -85,6 +95,8 @@ def detect_system_theme() -> str:
                 ["gsettings", "get", "org.gnome.desktop.interface", key],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=1.5,
                 check=False,
             )
@@ -93,13 +105,13 @@ def detect_system_theme() -> str:
         except (OSError, subprocess.SubprocessError):
             continue
 
-    kde_cfg = Path.home() / ".config" / "kdeglobals"
     try:
+        kde_cfg = Path.home() / ".config" / "kdeglobals"
         if kde_cfg.is_file():
             for line in kde_cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
                 if line.strip().lower().startswith("colorscheme=") and "dark" in line.lower():
                     return "dark"
-    except OSError:
+    except (OSError, RuntimeError):
         pass
 
     return "light"
@@ -117,11 +129,20 @@ def compute_all_indicator_drivers(
     for ind_id, state in indicator_states.items():
         if ind_id not in assets.indicators_by_id:
             continue
+        if not isinstance(state, dict):
+            raise ValidationError(f"Indicator '{ind_id}' state must be a JSON object.")
         status = state.get("status", "unknown")
         if status not in {"present", "absent"}:
             continue
-        confidence = float(state.get("confidence", 0.0))
-        if confidence <= 0.0:
+        raw_conf = state.get("confidence", 0.0)
+        if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
+            raise ValidationError(f"Indicator '{ind_id}' confidence must be numeric.")
+        confidence = float(raw_conf)
+        if not math.isfinite(confidence) or confidence < 0.0 or confidence > 1.0:
+            raise ValidationError(
+                f"Indicator '{ind_id}' confidence={confidence} must be in [0.0, 1.0]."
+            )
+        if confidence == 0.0:
             continue
 
         ind = assets.indicators_by_id[ind_id]
@@ -138,8 +159,12 @@ def compute_all_indicator_drivers(
         items.sort(key=lambda row: (-row[0], row[1]))
         for rank_idx, (_, ind_id, state, eff_likes) in enumerate(items, start=1):
             damping = 1.0 / math.sqrt(rank_idx)
+            raw_deltas = {
+                h_id: damping * math.log(eff_likes[h_id])
+                for h_id in HYPOTHESIS_IDS
+            }
             log_deltas = {
-                h_id: round(damping * math.log(eff_likes[h_id]), 4)
+                h_id: round(raw_deltas[h_id], 4)
                 for h_id in HYPOTHESIS_IDS
             }
             ind = assets.indicators_by_id[ind_id]
@@ -158,7 +183,7 @@ def compute_all_indicator_drivers(
                     "damping_factor": round(damping, 4),
                     "log_likelihood_deltas": log_deltas,
                     "impact_spread": round(
-                        max(log_deltas.values()) - min(log_deltas.values()), 4
+                        max(raw_deltas.values()) - min(raw_deltas.values()), 4
                     ),
                 }
             )
@@ -322,6 +347,7 @@ def build_session_dataset(
     session_purged: bool = False,
 ) -> dict[str, Any]:
     """Convert an existing ephemeral session JSON into a complete dashboard dataset."""
+    session = validate_session_dict(session, assets=assets)
     risk_profile = session.get("risk_profile", "standard")
     sensitive_terms = session.get("sensitive_terms", [])
     report_bundle = generate_report(
@@ -340,20 +366,24 @@ def build_session_dataset(
     for entry in session.get("turn_history", []):
         matched_records: list[dict[str, Any]] = []
         turn_present: set[str] = set()
-        for ind_id in entry.get("matched_indicator_ids", []):
-            if ind_id in indicators:
+        matched_ids = entry.get("matched_indicator_ids", [])
+        if not isinstance(matched_ids, list):
+            matched_ids = []
+        for ind_id in matched_ids:
+            if ind_id in indicators and ind_id in assets.indicators_by_id:
                 rec = indicators[ind_id]
+                rec_tier = rec.get("tier") or assets.indicators_by_id[ind_id].tier
                 cumulative_indicators[ind_id] = rec
-                cumulative_tiers.add(rec["tier"])
+                cumulative_tiers.add(rec_tier)
                 if rec.get("status") == "present":
                     turn_present.add(ind_id)
                 matched_records.append(
                     {
-                        "id": rec["id"],
-                        "tier": rec["tier"],
+                        "id": rec.get("id", ind_id),
+                        "tier": rec_tier,
                         "status": rec["status"],
-                        "confidence": rec["confidence"],
-                        "source": rec["source"],
+                        "confidence": rec.get("confidence", 0.0),
+                        "source": rec.get("source", "structured"),
                         "conflict_flagged": bool(rec.get("conflict_flagged", False)),
                     }
                 )
@@ -423,6 +453,150 @@ def build_session_dataset(
     }
 
 
+def _check_finite_number(val: Any, label: str, low: float, high: float) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValidationError(f"Report field '{label}' must be numeric.")
+    fval = float(val)
+    if not math.isfinite(fval) or fval < low or fval > high:
+        raise ValidationError(f"Report field '{label}' must be within [{low}, {high}].")
+    return fval
+
+
+def _check_non_neg_int(val: Any, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ValidationError(f"Report field '{label}' must be a non-negative integer.")
+    return val
+
+
+def validate_report_dict(report_obj: Any, assets: LoadedAssets) -> dict[str, Any]:
+    """Validate standalone diagnostic report JSON before rendering into dashboard HTML."""
+    if not isinstance(report_obj, dict):
+        raise ValidationError("Report JSON root must be a JSON object.")
+
+    required_keys = {
+        "risk_profile",
+        "classification",
+        "confidence",
+        "posteriors",
+        "composite_risk_score",
+        "tier_breakdown",
+        "indicators_summary",
+        "canary_protocol",
+        "opsec_metadata",
+    }
+    missing = required_keys - set(report_obj.keys())
+    if missing:
+        raise ValidationError(
+            f"Report JSON missing required keys: {sorted(missing)}."
+        )
+
+    risk_profile = report_obj["risk_profile"]
+    if not isinstance(risk_profile, str) or risk_profile not in assets.taxonomy["prior_profiles"]:
+        raise ValidationError(
+            f"Report JSON has invalid risk_profile {risk_profile!r}; "
+            f"allowed: {sorted(assets.taxonomy['prior_profiles'].keys())}."
+        )
+
+    cls = report_obj["classification"]
+    if not isinstance(cls, dict) or cls.get("id") not in HYPOTHESIS_IDS:
+        raise ValidationError("Report JSON 'classification' must be an object with a valid hypothesis id.")
+    for key in ("label", "posture_summary"):
+        if not isinstance(cls.get(key), str):
+            raise ValidationError(f"Report JSON 'classification.{key}' must be a string.")
+
+    posteriors = report_obj["posteriors"]
+    if not isinstance(posteriors, dict) or set(posteriors.keys()) != set(HYPOTHESIS_IDS):
+        raise ValidationError(
+            f"Report JSON 'posteriors' must define exact hypotheses {HYPOTHESIS_IDS}."
+        )
+    for h_id in HYPOTHESIS_IDS:
+        _check_finite_number(posteriors[h_id], f"posteriors.{h_id}", 0.0, 1.0)
+
+    _check_finite_number(report_obj["composite_risk_score"], "composite_risk_score", 0.0, 100.0)
+
+    conf = report_obj["confidence"]
+    if not isinstance(conf, dict):
+        raise ValidationError("Report JSON 'confidence' must be an object.")
+    if conf.get("level") not in {"low", "moderate", "high"}:
+        raise ValidationError("Report JSON 'confidence.level' must be 'low', 'moderate', or 'high'.")
+    if not isinstance(conf.get("insufficient_data"), bool):
+        raise ValidationError("Report JSON 'confidence.insufficient_data' must be a boolean.")
+    _check_non_neg_int(conf.get("core_tiers_covered"), "confidence.core_tiers_covered")
+    _check_non_neg_int(conf.get("core_tiers_total"), "confidence.core_tiers_total")
+    _check_finite_number(conf.get("coverage_percent"), "confidence.coverage_percent", 0.0, 100.0)
+
+    ind_sum = report_obj["indicators_summary"]
+    if not isinstance(ind_sum, dict):
+        raise ValidationError("Report JSON 'indicators_summary' must be an object.")
+    for key in ("total_catalog_indicators", "present_count", "absent_count", "unassessed_count"):
+        _check_non_neg_int(ind_sum.get(key), f"indicators_summary.{key}")
+
+    tier_breakdown = report_obj["tier_breakdown"]
+    if not isinstance(tier_breakdown, list):
+        raise ValidationError("Report JSON 'tier_breakdown' must be a list.")
+    for idx, tb in enumerate(tier_breakdown):
+        if not isinstance(tb, dict):
+            raise ValidationError(f"Report JSON 'tier_breakdown[{idx}]' must be an object.")
+        if not isinstance(tb.get("tier_id"), str) or not isinstance(tb.get("label"), str):
+            raise ValidationError(f"Report JSON 'tier_breakdown[{idx}]' missing string tier_id/label.")
+        if not isinstance(tb.get("covered"), bool):
+            raise ValidationError(f"Report JSON 'tier_breakdown[{idx}].covered' must be a boolean.")
+        _check_finite_number(tb.get("risk_index"), f"tier_breakdown[{idx}].risk_index", 0.0, 100.0)
+        for list_k in ("active_indicators", "disconfirming_indicators"):
+            vals = tb.get(list_k)
+            if not isinstance(vals, list) or not all(isinstance(v, str) for v in vals):
+                raise ValidationError(
+                    f"Report JSON 'tier_breakdown[{idx}].{list_k}' must be a list of strings."
+                )
+
+    canary = report_obj["canary_protocol"]
+    if not isinstance(canary, dict) or not isinstance(canary.get("recommended"), bool):
+        raise ValidationError("Report JSON 'canary_protocol' must be an object with boolean 'recommended'.")
+    for key in ("domain_key", "domain_label", "script", "observation_criteria", "safety_guardrail"):
+        if not isinstance(canary.get(key), str):
+            raise ValidationError(f"Report JSON 'canary_protocol.{key}' must be a string.")
+
+    opsec = report_obj["opsec_metadata"]
+    if not isinstance(opsec, dict):
+        raise ValidationError("Report JSON 'opsec_metadata' must be an object.")
+    _check_non_neg_int(opsec.get("redaction_count"), "opsec_metadata.redaction_count")
+    _check_non_neg_int(opsec.get("turn_count"), "opsec_metadata.turn_count")
+    if not isinstance(opsec.get("session_purged"), bool):
+        raise ValidationError("Report JSON 'opsec_metadata.session_purged' must be a boolean.")
+
+    if "top_drivers" in report_obj:
+        drivers = report_obj["top_drivers"]
+        if not isinstance(drivers, list):
+            raise ValidationError("Report JSON 'top_drivers' must be a list.")
+        for idx, drv in enumerate(drivers):
+            if not isinstance(drv, dict) or not isinstance(drv.get("id"), str):
+                raise ValidationError(f"Report JSON 'top_drivers[{idx}]' must be an object with string 'id'.")
+            _check_finite_number(drv.get("confidence"), f"top_drivers[{idx}].confidence", 0.0, 1.0)
+
+    if "blind_spots" in report_obj:
+        bs = report_obj["blind_spots"]
+        if not isinstance(bs, list) or not all(isinstance(x, str) for x in bs):
+            raise ValidationError("Report JSON 'blind_spots' must be a list of strings.")
+
+    if "countermeasures" in report_obj:
+        cms = report_obj["countermeasures"]
+        if not isinstance(cms, list):
+            raise ValidationError("Report JSON 'countermeasures' must be a list.")
+        for idx, ph in enumerate(cms):
+            if not isinstance(ph, dict):
+                raise ValidationError(f"Report JSON 'countermeasures[{idx}]' must be an object.")
+            for key in ("phase", "action", "objective"):
+                if not isinstance(ph.get(key), str):
+                    raise ValidationError(
+                        f"Report JSON 'countermeasures[{idx}].{key}' must be a string."
+                    )
+
+    if "legal_disclaimer" in report_obj and not isinstance(report_obj["legal_disclaimer"], str):
+        raise ValidationError("Report JSON 'legal_disclaimer' must be a string.")
+
+    return report_obj
+
+
 def build_report_dataset(
     report_json: dict[str, Any],
     assets: LoadedAssets,
@@ -430,7 +604,8 @@ def build_report_dataset(
     label: str = "Imported Executive Report",
 ) -> dict[str, Any]:
     """Convert a standalone generated report JSON into a dashboard dataset."""
-    risk_profile = report_json.get("risk_profile", "standard")
+    report_json = validate_report_dict(report_json, assets)
+    risk_profile = report_json["risk_profile"]
     prior_entry = _prior_trajectory_entry(risk_profile, assets)
 
     indicator_states: dict[str, dict[str, Any]] = {}
@@ -590,15 +765,22 @@ def render_dashboard_html(
     if not template_path.is_file():
         raise ValidationError(f"Dashboard template not found: {template_path}")
 
-    template = template_path.read_text(encoding="utf-8")
+    try:
+        template = template_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValidationError(f"Unable to read dashboard template ({template_path}): {exc}") from exc
     if DATA_PLACEHOLDER not in template:
         raise ValidationError(
             f"Dashboard template missing required placeholder {DATA_PLACEHOLDER}."
         )
 
-    # Escape closing script sequences defensively before inline embedding.
-    serialized = json.dumps(bundle, ensure_ascii=True, separators=(",", ":")).replace(
-        "</", "<\\/"
+    # Escape HTML-significant characters defensively so embedded JSON cannot break
+    # out of <script> or enter HTML5 script-data-double-escaped state via <!-- <script>.
+    serialized = (
+        json.dumps(bundle, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
     )
     return template.replace(DATA_PLACEHOLDER, serialized, 1)
 
@@ -620,8 +802,11 @@ def write_dashboard(
     )
     html = render_dashboard_html(bundle, assets_dir=assets_dir)
     target = validate_safe_path(output_path, must_exist=False)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(html, encoding="utf-8")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(html, encoding="utf-8")
+    except OSError as exc:
+        raise SessionError(f"Failed to write dashboard HTML ({target}): {exc}") from exc
 
     return {
         "status": "ok",
@@ -684,21 +869,30 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 2
 
-    configure_logging(args.log_level)
-
     try:
+        configure_logging(args.log_level)
+
+        provided_sources = sum(
+            val is not None
+            for val in (args.session_file, args.session_json, args.report_json)
+        )
+        if provided_sources > 1:
+            raise ValidationError(
+                "Provide at most one of --session-file, --session-json, or --report-json."
+            )
+
         session_obj: dict[str, Any] | None = None
         report_obj: dict[str, Any] | None = None
 
-        if args.session_file:
+        if args.session_file is not None:
             session_obj = load_session_from_file(args.session_file)
-        elif args.session_json:
+        elif args.session_json is not None:
             session_obj = load_session_from_json(args.session_json)
-        elif args.report_json:
+        elif args.report_json is not None:
             rep_path = validate_safe_path(args.report_json, must_exist=True)
             try:
                 report_obj = json.loads(rep_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise ValidationError(
                     f"Unable to read or parse report JSON ({rep_path}): {exc}"
                 ) from exc

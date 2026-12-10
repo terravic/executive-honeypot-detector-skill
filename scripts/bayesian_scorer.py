@@ -69,14 +69,30 @@ def score_indicators(
     present_count = 0
     absent_count = 0
 
+    if not isinstance(indicator_states, dict):
+        raise ValidationError("indicator_states must be a JSON object.")
+
     for ind_id, state in indicator_states.items():
         if ind_id not in assets.indicators_by_id:
             continue
+        if not isinstance(state, dict):
+            raise ValidationError(f"Indicator '{ind_id}' state must be a JSON object.")
         status = state.get("status", "unknown")
-        if status not in {"present", "absent"}:
+        if status not in {"present", "absent", "unknown"}:
+            raise ValidationError(
+                f"Indicator '{ind_id}' has invalid status {status!r}."
+            )
+        if status == "unknown":
             continue
-        confidence = float(state.get("confidence", 0.0))
-        if confidence <= 0.0:
+        raw_conf = state.get("confidence", 0.0)
+        if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
+            raise ValidationError(f"Indicator '{ind_id}' confidence must be numeric.")
+        confidence = float(raw_conf)
+        if not math.isfinite(confidence) or confidence < 0.0 or confidence > 1.0:
+            raise ValidationError(
+                f"Indicator '{ind_id}' confidence={confidence} must be in [0.0, 1.0]."
+            )
+        if confidence == 0.0:
             continue
 
         if status == "present":
@@ -145,12 +161,13 @@ def score_indicators(
         tier_max_weights[ind.tier] += ind.severity_weight
         st = indicator_states.get(ind.id)
         if st and st.get("status") == "present":
-            tier_active_weights[ind.tier] += ind.severity_weight * float(
-                st.get("confidence", 0.0)
-            )
-            tier_present_lists[ind.tier].append(ind.id)
+            st_conf = float(st.get("confidence", 0.0))
+            if st_conf > 0.0:
+                tier_active_weights[ind.tier] += ind.severity_weight * st_conf
+                tier_present_lists[ind.tier].append(ind.id)
         elif st and st.get("status") == "absent":
-            tier_absent_lists[ind.tier].append(ind.id)
+            if float(st.get("confidence", 0.0)) > 0.0:
+                tier_absent_lists[ind.tier].append(ind.id)
 
     core_tiers_total = 0
     core_tiers_covered = 0

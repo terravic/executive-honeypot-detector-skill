@@ -9,13 +9,15 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
+import string
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from scripts import TaxonomyError, ValidationError, get_assets_dir
-from scripts.sanitizer import make_safe_excerpt
+from scripts.sanitizer import make_safe_excerpt, sanitize_text
 
 logger = logging.getLogger("honeypot_skill.taxonomy")
 
@@ -25,6 +27,31 @@ HYPOTHESIS_IDS = (
     "tier_1_benign",
     "tier_2_commercial_fraud",
     "tier_3_ci_honeypot",
+)
+_REPORT_TEMPLATE_FIELDS = frozenset(
+    {
+        "session_id",
+        "generated_at",
+        "risk_profile",
+        "redaction_count",
+        "classification_label",
+        "confidence_level",
+        "coverage_percent",
+        "composite_risk_score",
+        "present_count",
+        "absent_count",
+        "confidence_warning",
+        "posture_summary",
+        "p_benign_pct",
+        "p_fraud_pct",
+        "p_ci_pct",
+        "tier_breakdown_rows",
+        "blind_spots_section",
+        "indicator_evidence_section",
+        "countermeasures_section",
+        "canary_section",
+        "legal_disclaimer",
+    }
 )
 
 # Keyword heuristics used strictly for tailoring passive Canary Protocol examples.
@@ -88,17 +115,57 @@ class LoadedAssets:
     report_template: str
 
 
+def _parse_asset_float(value: Any, label: str) -> float:
+    """Parse a finite non-boolean numeric value from declarative JSON assets."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TaxonomyError(f"{label} must be a numeric value.")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise TaxonomyError(f"{label} must be finite.")
+    return fval
+
+
 def _load_json_file(path: Path, label: str) -> dict[str, Any]:
     """Read and parse a JSON asset file with explicit error reporting."""
     if not path.is_file():
         raise TaxonomyError(f"Required {label} asset file not found: {path}")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise TaxonomyError(f"Failed to parse {label} JSON ({path}): {exc}") from exc
     if not isinstance(data, dict):
         raise TaxonomyError(f"{label} root must be a JSON object: {path}")
     return data
+
+
+_REPORT_TEMPLATE_INT_FIELDS = frozenset(
+    {"redaction_count", "present_count", "absent_count"}
+)
+
+
+def _validate_report_template(template_text: str) -> None:
+    """Verify report_template.md format syntax and placeholder keys."""
+    try:
+        parsed = list(string.Formatter().parse(template_text))
+    except ValueError as exc:
+        raise TaxonomyError(f"Invalid format syntax in report_template.md: {exc}") from exc
+    for _, field_name, _, _ in parsed:
+        if field_name is None:
+            continue
+        if field_name not in _REPORT_TEMPLATE_FIELDS:
+            raise TaxonomyError(
+                f"report_template.md references unknown placeholder '{field_name}'."
+            )
+    sample_values = {
+        k: (0 if k in _REPORT_TEMPLATE_INT_FIELDS else "")
+        for k in _REPORT_TEMPLATE_FIELDS
+    }
+    try:
+        template_text.format(**sample_values)
+    except (KeyError, IndexError, ValueError) as exc:
+        raise TaxonomyError(
+            f"Invalid format specification in report_template.md: {exc}"
+        ) from exc
 
 
 def load_and_validate_assets(assets_dir: str | Path | None = None) -> LoadedAssets:
@@ -112,7 +179,30 @@ def load_and_validate_assets(assets_dir: str | Path | None = None) -> LoadedAsse
     template_path = resolved_dir / "report_template.md"
     if not template_path.is_file():
         raise TaxonomyError(f"Required report template not found: {template_path}")
-    report_template = template_path.read_text(encoding="utf-8")
+    try:
+        report_template = template_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise TaxonomyError(f"Failed to read report template ({template_path}): {exc}") from exc
+    _validate_report_template(report_template)
+
+    # Validate hypotheses metadata matches HYPOTHESIS_IDS.
+    hypotheses = taxonomy.get("hypotheses")
+    if not isinstance(hypotheses, list):
+        raise TaxonomyError(f"Taxonomy must define 'hypotheses' list for {HYPOTHESIS_IDS}.")
+    seen_hyps: set[str] = set()
+    for hyp in hypotheses:
+        if not isinstance(hyp, dict):
+            raise TaxonomyError("Each taxonomy hypothesis entry must be an object.")
+        h_id = hyp.get("id")
+        if not isinstance(h_id, str) or h_id in seen_hyps:
+            raise TaxonomyError(f"Duplicate or invalid hypothesis id: {h_id!r}")
+        if not isinstance(hyp.get("label"), str) or not hyp["label"].strip():
+            raise TaxonomyError(f"Hypothesis '{h_id}' missing non-empty 'label'.")
+        if not isinstance(hyp.get("description"), str) or not hyp["description"].strip():
+            raise TaxonomyError(f"Hypothesis '{h_id}' missing non-empty 'description'.")
+        seen_hyps.add(h_id)
+    if seen_hyps != set(HYPOTHESIS_IDS):
+        raise TaxonomyError(f"Taxonomy must define exact hypotheses {HYPOTHESIS_IDS}.")
 
     # Validate prior profiles sum to 1.0 across all hypotheses.
     prior_profiles = taxonomy.get("prior_profiles")
@@ -125,20 +215,23 @@ def load_and_validate_assets(assets_dir: str | Path | None = None) -> LoadedAsse
             raise TaxonomyError(
                 f"Prior profile '{profile_name}' must define exact hypotheses {HYPOTHESIS_IDS}."
             )
-        total = sum(float(v) for v in priors.values())
+        parsed_priors: dict[str, float] = {}
+        for h_id, prob in priors.items():
+            fprob = _parse_asset_float(prob, f"Prior '{profile_name}.{h_id}'")
+            if not (0.0 < fprob < 1.0):
+                raise TaxonomyError(
+                    f"Prior '{profile_name}.{h_id}' must be strictly between 0 and 1."
+                )
+            parsed_priors[h_id] = fprob
+        total = sum(parsed_priors.values())
         if abs(total - 1.0) > 1e-6:
             raise TaxonomyError(
                 f"Prior profile '{profile_name}' probabilities must sum to 1.0 (got {total:.6f})."
             )
-        for h_id, prob in priors.items():
-            if not (0.0 < float(prob) < 1.0):
-                raise TaxonomyError(
-                    f"Prior '{profile_name}.{h_id}' must be strictly between 0 and 1."
-                )
 
     # Validate tiers and baseline probes.
     tiers_list = taxonomy.get("tiers")
-    probes_map = probes_cfg.get("probes", {})
+    probes_map = probes_cfg.get("probes")
     if not isinstance(tiers_list, list) or not tiers_list:
         raise TaxonomyError("Taxonomy missing valid 'tiers' array.")
     if not isinstance(probes_map, dict) or not probes_map:
@@ -146,15 +239,27 @@ def load_and_validate_assets(assets_dir: str | Path | None = None) -> LoadedAsse
 
     tiers_by_id: dict[str, dict[str, Any]] = {}
     for tier_obj in tiers_list:
+        if not isinstance(tier_obj, dict):
+            raise TaxonomyError("Each tier entry must be a JSON object.")
         t_id = tier_obj.get("id")
         baseline_probe = tier_obj.get("baseline_probe_id")
-        if not t_id or t_id in tiers_by_id:
+        if not isinstance(t_id, str) or not t_id or t_id in tiers_by_id:
             raise TaxonomyError(f"Duplicate or missing tier id: {t_id!r}")
+        if not isinstance(tier_obj.get("label"), str) or not tier_obj["label"].strip():
+            raise TaxonomyError(f"Tier '{t_id}' missing non-empty 'label'.")
         if baseline_probe not in probes_map:
             raise TaxonomyError(
                 f"Tier '{t_id}' references unknown baseline_probe_id '{baseline_probe}'."
             )
         tiers_by_id[t_id] = tier_obj
+
+    for p_id, p_meta in probes_map.items():
+        if not isinstance(p_meta, dict):
+            raise TaxonomyError(f"Probe '{p_id}' must be a JSON object.")
+        if p_meta.get("tier") not in tiers_by_id:
+            raise TaxonomyError(f"Probe '{p_id}' references unknown tier {p_meta.get('tier')!r}.")
+        if not isinstance(p_meta.get("question"), str) or not p_meta["question"].strip():
+            raise TaxonomyError(f"Probe '{p_id}' missing non-empty 'question'.")
 
     # Validate exactly 32 discrete indicators.
     raw_indicators = taxonomy.get("indicators")
@@ -168,8 +273,10 @@ def load_and_validate_assets(assets_dir: str | Path | None = None) -> LoadedAsse
 
     indicators_by_id: dict[str, CompiledIndicator] = {}
     for item in raw_indicators:
+        if not isinstance(item, dict):
+            raise TaxonomyError("Each indicator entry must be a JSON object.")
         ind_id = item.get("id")
-        if not ind_id or ind_id in indicators_by_id:
+        if not isinstance(ind_id, str) or not ind_id or ind_id in indicators_by_id:
             raise TaxonomyError(f"Duplicate or missing indicator id: {ind_id!r}")
 
         tier_id = item.get("tier")
@@ -182,33 +289,42 @@ def load_and_validate_assets(assets_dir: str | Path | None = None) -> LoadedAsse
                 f"Indicator '{ind_id}' references unknown followup_probe_id '{followup_id}'."
             )
 
-        likelihoods = item.get("likelihoods", {})
-        if set(likelihoods.keys()) != set(HYPOTHESIS_IDS):
+        likelihoods = item.get("likelihoods")
+        if not isinstance(likelihoods, dict) or set(likelihoods.keys()) != set(HYPOTHESIS_IDS):
             raise TaxonomyError(
                 f"Indicator '{ind_id}' likelihoods must contain exact hypotheses {HYPOTHESIS_IDS}."
             )
         parsed_likelihoods: dict[str, float] = {}
         for h_id, val in likelihoods.items():
-            fval = float(val)
+            fval = _parse_asset_float(val, f"Indicator '{ind_id}' likelihood '{h_id}'")
             if not (0.0 < fval < 1.0):
                 raise TaxonomyError(
                     f"Indicator '{ind_id}' likelihood '{h_id}'={fval} must be strictly in (0, 1)."
                 )
             parsed_likelihoods[h_id] = fval
 
-        weight = float(item.get("severity_weight", 0.0))
+        weight = _parse_asset_float(
+            item.get("severity_weight"), f"Indicator '{ind_id}' severity_weight"
+        )
         if not (1.0 <= weight <= 5.0):
             raise TaxonomyError(
                 f"Indicator '{ind_id}' severity_weight={weight} must be within [1.0, 5.0]."
             )
 
+        raw_pos = item.get("positive_patterns", [])
+        raw_neg = item.get("negation_patterns", [])
+        if not isinstance(raw_pos, list) or not all(isinstance(p, str) for p in raw_pos):
+            raise TaxonomyError(
+                f"Indicator '{ind_id}' positive_patterns must be a list of regex strings."
+            )
+        if not isinstance(raw_neg, list) or not all(isinstance(p, str) for p in raw_neg):
+            raise TaxonomyError(
+                f"Indicator '{ind_id}' negation_patterns must be a list of regex strings."
+            )
+
         try:
-            pos_patterns = tuple(
-                re.compile(p, re.IGNORECASE) for p in item.get("positive_patterns", [])
-            )
-            neg_patterns = tuple(
-                re.compile(p, re.IGNORECASE) for p in item.get("negation_patterns", [])
-            )
+            pos_patterns = tuple(re.compile(p, re.IGNORECASE) for p in raw_pos)
+            neg_patterns = tuple(re.compile(p, re.IGNORECASE) for p in raw_neg)
         except re.error as exc:
             raise TaxonomyError(
                 f"Invalid regex pattern in indicator '{ind_id}': {exc}"
@@ -234,25 +350,84 @@ def load_and_validate_assets(assets_dir: str | Path | None = None) -> LoadedAsse
         )
 
     # Validate dynamic follow-up rules reference known indicators and probes.
-    for rule in probes_cfg.get("dynamic_followup_rules", []):
+    dynamic_rules = probes_cfg.get("dynamic_followup_rules", [])
+    if not isinstance(dynamic_rules, list):
+        raise TaxonomyError("probes_and_countermeasures.json 'dynamic_followup_rules' must be a list.")
+    for rule in dynamic_rules:
+        if not isinstance(rule, dict):
+            raise TaxonomyError("Each dynamic follow-up rule must be a JSON object.")
         r_id = rule.get("rule_id")
-        for ind_id in rule.get("trigger_indicators", []):
+        if not isinstance(r_id, str) or not r_id:
+            raise TaxonomyError("Dynamic follow-up rule missing 'rule_id'.")
+        for field in ("vector_label", "next_action"):
+            if not isinstance(rule.get(field), str) or not rule[field].strip():
+                raise TaxonomyError(f"Dynamic rule '{r_id}' missing non-empty '{field}'.")
+        trig_list = rule.get("trigger_indicators", [])
+        prio_list = rule.get("priority_probes", [])
+        if not isinstance(trig_list, list) or not isinstance(prio_list, list):
+            raise TaxonomyError(f"Dynamic rule '{r_id}' triggers and priority_probes must be lists.")
+        for ind_id in trig_list:
             if ind_id not in indicators_by_id:
                 raise TaxonomyError(
                     f"Dynamic rule '{r_id}' references unknown indicator '{ind_id}'."
                 )
-        for p_id in rule.get("priority_probes", []):
+        for p_id in prio_list:
             if p_id not in probes_map:
                 raise TaxonomyError(
                     f"Dynamic rule '{r_id}' references unknown probe '{p_id}'."
                 )
 
-    # Validate countermeasures exist for all hypotheses.
-    countermeasures = probes_cfg.get("countermeasures", {})
-    if set(countermeasures.keys()) != set(HYPOTHESIS_IDS):
+    # Validate inception prompt, countermeasures, canary protocols, and legal disclaimer.
+    inception = probes_cfg.get("inception_prompt")
+    if (
+        not isinstance(inception, dict)
+        or not isinstance(inception.get("probe_id"), str)
+        or not inception["probe_id"].strip()
+        or inception.get("tier") not in tiers_by_id
+        or not isinstance(inception.get("question"), str)
+        or not inception["question"].strip()
+    ):
+        raise TaxonomyError("probes_and_countermeasures.json missing valid 'inception_prompt'.")
+
+    countermeasures = probes_cfg.get("countermeasures")
+    if not isinstance(countermeasures, dict) or set(countermeasures.keys()) != set(HYPOTHESIS_IDS):
         raise TaxonomyError(
             f"Countermeasures must be defined for all hypotheses {HYPOTHESIS_IDS}."
         )
+    for h_id, cm in countermeasures.items():
+        if not isinstance(cm, dict):
+            raise TaxonomyError(f"Countermeasure block '{h_id}' must be an object.")
+        if not isinstance(cm.get("posture_summary"), str) or not cm["posture_summary"].strip():
+            raise TaxonomyError(f"Countermeasure '{h_id}' missing non-empty 'posture_summary'.")
+        phases = cm.get("phases")
+        if not isinstance(phases, list) or not phases:
+            raise TaxonomyError(f"Countermeasure '{h_id}' must define a non-empty 'phases' list.")
+        for idx, phase in enumerate(phases):
+            if not isinstance(phase, dict):
+                raise TaxonomyError(f"Countermeasure '{h_id}' phase {idx} must be an object.")
+            for key in ("phase", "action", "objective"):
+                if not isinstance(phase.get(key), str) or not phase[key].strip():
+                    raise TaxonomyError(
+                        f"Countermeasure '{h_id}' phase {idx} missing non-empty '{key}'."
+                    )
+
+    canary = probes_cfg.get("canary_protocols")
+    if not isinstance(canary, dict) or "general_operations" not in canary:
+        raise TaxonomyError(
+            "probes_and_countermeasures.json missing 'canary_protocols.general_operations'."
+        )
+    for domain_key, c_entry in canary.items():
+        if not isinstance(c_entry, dict):
+            raise TaxonomyError(f"Canary protocol '{domain_key}' must be an object.")
+        for key in ("domain_label", "script", "observation_criteria", "safety_guardrail"):
+            if not isinstance(c_entry.get(key), str) or not c_entry[key].strip():
+                raise TaxonomyError(
+                    f"Canary protocol '{domain_key}' missing non-empty '{key}'."
+                )
+
+    disclaimer = probes_cfg.get("legal_disclaimer")
+    if not isinstance(disclaimer, str) or not disclaimer.strip():
+        raise TaxonomyError("probes_and_countermeasures.json missing non-empty 'legal_disclaimer'.")
 
     logger.debug("Validated taxonomy with %d indicators.", len(indicators_by_id))
     return LoadedAssets(
@@ -275,6 +450,7 @@ def validate_structured_observations(
         raise ValidationError("observations payload must be a JSON array.")
 
     validated: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
     for idx, entry in enumerate(observations):
         if not isinstance(entry, dict):
             raise ValidationError(f"Observation entry at index {idx} must be an object.")
@@ -283,6 +459,11 @@ def validate_structured_observations(
             raise ValidationError(
                 f"Observation entry at index {idx} references unknown indicator id '{ind_id}'."
             )
+        if ind_id in seen_ids:
+            raise ValidationError(
+                f"Duplicate observation for indicator id '{ind_id}' at index {idx}."
+            )
+        seen_ids.add(ind_id)
         status = entry.get("status")
         if status not in VALID_STATUSES:
             raise ValidationError(
@@ -290,12 +471,13 @@ def validate_structured_observations(
                 f"Allowed values: {sorted(VALID_STATUSES)}."
             )
         raw_conf = entry.get("confidence", 0.85)
-        try:
-            confidence = float(raw_conf)
-        except (TypeError, ValueError) as exc:
+        if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
             raise ValidationError(
                 f"Observation '{ind_id}' confidence must be numeric."
-            ) from exc
+            )
+        confidence = float(raw_conf)
+        if not math.isfinite(confidence):
+            raise ValidationError(f"Observation '{ind_id}' confidence must be finite.")
         if status != "unknown" and not (0.0 < confidence <= 1.0):
             raise ValidationError(
                 f"Observation '{ind_id}' confidence={confidence} must be in (0.0, 1.0]."
@@ -303,7 +485,12 @@ def validate_structured_observations(
         if status == "unknown":
             confidence = 0.0
 
-        evidence = str(entry.get("evidence", "")).strip()
+        raw_evidence = entry.get("evidence", "")
+        if raw_evidence is None:
+            raw_evidence = ""
+        if not isinstance(raw_evidence, str):
+            raise ValidationError(f"Observation '{ind_id}' evidence must be a string.")
+        evidence = raw_evidence.strip()
         validated.append(
             {
                 "id": ind_id,
@@ -358,6 +545,7 @@ def extract_indicators(
     structured_observations: list[dict[str, Any]] | None = None,
     existing_indicators: dict[str, dict[str, Any]] | None = None,
     previous_canary_domain: str = "general_operations",
+    sensitive_terms: list[str] | None = None,
 ) -> dict[str, Any]:
     """Perform hybrid deterministic regex and structured indicator evaluation.
 
@@ -410,7 +598,13 @@ def extract_indicators(
         if struct_item is not None and struct_item["status"] != "unknown":
             final_status = struct_item["status"]
             final_conf = struct_item["confidence"]
-            final_evidence = struct_item["evidence"] or excerpt
+            raw_struct_ev = struct_item["evidence"]
+            sanitized_struct_ev = (
+                sanitize_text(raw_struct_ev, sensitive_terms=sensitive_terms).sanitized_text
+                if raw_struct_ev
+                else ""
+            )
+            final_evidence = sanitized_struct_ev or excerpt
             if regex_status is not None and regex_status == final_status:
                 source = "hybrid"
                 final_conf = max(final_conf, regex_conf)

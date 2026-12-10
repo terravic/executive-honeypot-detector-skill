@@ -89,8 +89,8 @@
       },
       "positive_patterns": [
         "\\bhotel\\s+(?:bar|lounge|lobby)\\b",
-        "\\b(?:conference|summit|symposium|forum|trade\\s+show)\\b.*\\b(?:overseas|geneva|zurich|davos|london|singapore|dubai|international|abroad)\\b",
-        "\\b(?:overseas|international|abroad)\\b.*\\b(?:conference|summit|symposium|hotel|flight|lounge)\\b",
+        "\\b(?:conference|summit|symposium|forum|trade\\s+show)\\b[^.\\n]{0,160}\\b(?:overseas|geneva|zurich|davos|london|singapore|dubai|international|abroad)\\b",
+        "\\b(?:overseas|international|abroad)\\b[^.\\n]{0,160}\\b(?:conference|summit|symposium|hotel|flight|lounge)\\b",
         "\\b(?:airport|transit|executive|private)\\s+lounge\\b"
       ],
       "negation_patterns": [
@@ -157,7 +157,7 @@
         "tier_3_ci_honeypot": 0.75
       },
       "positive_patterns": [
-        "\\b(?:already\\s+knew|seemed\\s+familiar\\s+with|surprisingly\\s+informed\\s+about)\\b.*\\b(?:career|company|industry|divorce|board|role|background)\\b",
+        "\\b(?:already\\s+knew|seemed\\s+familiar\\s+with|surprisingly\\s+informed\\s+about)\\b[^.\\n]{0,160}\\b(?:career|company|industry|divorce|board|role|background)\\b",
         "\\b(?:referenced|mentioned)\\s+(?:my\\s+)?(?:recent\\s+reorg|previous\\s+company|divorce|old\\s+interview)\\s+before\\s+i\\s+(?:told|mentioned)\\b"
       ],
       "negation_patterns": [
@@ -225,7 +225,7 @@
       },
       "positive_patterns": [
         "\\b(?:international\\s+art\\s+logistics|art\\s+dealer|independent\\s+consultant|import[/ ]export|private\\s+wealth\\s+advisor|family\\s+office|freelance\\s+advisory|private\\s+clients\\s+only|gemstone|offshore\\s+broker)\\b",
-        "\\b(?:mostly\\s+remote|travel[- ]heavy|self[- ]employed)\\b.*\\b(?:private\\s+clients|confidential\\s+clients|nda)\\b"
+        "\\b(?:mostly\\s+remote|travel[- ]heavy|self[- ]employed)\\b[^.\\n]{0,160}\\b(?:private\\s+clients|confidential\\s+clients|nda)\\b"
       ],
       "negation_patterns": [
         "\\b(?:verifiable\\s+(?:\\d+[- ]year\\s+)?career|works\\s+at\\s+(?:a\\s+)?(?:regional\\s+hospital|public\\s+company|university|established\\s+firm)|tenured|publicly\\s+listed\\s+directory)\\b"
@@ -269,7 +269,7 @@
       },
       "positive_patterns": [
         "\\b(?:never\\s+met|no\\s+verifiable|zero\\s+contact\\s+with)\\s+(?:any\\s+)?(?:family|parents|siblings|childhood\\s+friends|long[- ]term\\s+(?:friends|contacts|colleagues))\\b",
-        "\\b(?:avoids|declines|makes\\s+excuses)\\b.*\\b(?:introducing\\s+(?:family|friends)|video\\s+call\\s+with\\s+family)\\b"
+        "\\b(?:avoids|declines|makes\\s+excuses)\\b[^.\\n]{0,160}\\b(?:introducing\\s+(?:family|friends)|video\\s+call\\s+with\\s+family)\\b"
       ],
       "negation_patterns": [
         "\\b(?:met\\s+(?:her|his|their)\\s+(?:parents|family|brother|sister|lifelong\\s+friends|college\\s+friends|colleagues)|introduced\\s+me\\s+to\\s+(?:family|lifelong\\s+friends))\\b"
@@ -334,7 +334,7 @@
         "tier_3_ci_honeypot": 0.72
       },
       "positive_patterns": [
-        "\\b(?:reluctant|refuses|avoids|cancels)\\b.*\\b(?:my\\s+(?:friends|family|colleagues|advisors|circle)|group\\s+dinners)\\b",
+        "\\b(?:reluctant|refuses|avoids|cancels)\\b[^.\\n]{0,160}\\b(?:my\\s+(?:friends|family|colleagues|advisors|circle)|group\\s+dinners)\\b",
         "\\bprefers\\s+to\\s+keep\\s+(?:us|the\\s+relationship)\\s+(?:secret|completely\\s+private|hidden\\s+from\\s+friends)\\b"
       ],
       "negation_patterns": [
@@ -356,7 +356,7 @@
         "tier_3_ci_honeypot": 0.86
       },
       "positive_patterns": [
-        "\\b(?:steers|redirects|steered|asks\\s+repeatedly|persistent\\s+interest)\\b.*\\b(?:m&a|merger|acquisition|board\\s+(?:disputes|politics|votes)|reorganization|restructuring|governance|deal\\s+pipeline)\\b",
+        "\\b(?:steers|redirects|steered|asks\\s+repeatedly|persistent\\s+interest)\\b[^.\\n]{0,160}\\b(?:m&a|merger|acquisition|board\\s+(?:disputes|politics|votes)|reorganization|restructuring|governance|deal\\s+pipeline)\\b",
         "\\b(?:unannounced\\s+acquisition|board\\s+disputes|internal\\s+reorganizations|acquisition\\s+targets)\\b"
       ],
       "negation_patterns": [

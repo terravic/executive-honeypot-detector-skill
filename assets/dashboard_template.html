@@ -5,9 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Executive Counterintelligence Risk Diagnostic</title>
   <meta name="description" content="Standalone counterintelligence honeypot diagnostic dashboard with Bayesian threat trajectory, 32-indicator attribution, 3D threat topology, and ephemeral in-browser guided interview.">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600&family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
   <style>
     :root {
       --bg-canvas: #FAFAF9;
@@ -1581,7 +1578,9 @@
 
     function roundTo(val, digits) {
       const m = Math.pow(10, digits);
-      return Math.round((val + Number.EPSILON) * m) / m;
+      const sign = val < 0 ? -1 : 1;
+      const res = sign * Math.round((Math.abs(val) + Number.EPSILON) * m) / m;
+      return res === 0 ? 0 : res;
     }
 
     function normalizeSensitiveTerms(terms) {
@@ -1633,11 +1632,11 @@
 
       const normTerms = normalizeSensitiveTerms(sensitiveTerms);
       for (const term of normTerms) {
-        const re = new RegExp("(^|[^\\w])(" + escapeRegExp(term) + ")(?![\\w])", "gi");
+        const re = new RegExp("(?<![\\p{L}\\p{N}_])" + escapeRegExp(term) + "(?![\\p{L}\\p{N}_])", "giu");
         let count = 0;
-        current = current.replace(re, function (_, lead) {
+        current = current.replace(re, function () {
           count += 1;
-          return lead + "[REDACTED_ENTITY]";
+          return "[REDACTED_ENTITY]";
         });
         if (count > 0) {
           totalCount += count;
@@ -1713,19 +1712,24 @@
       return "general_operations";
     }
 
-    function extractIndicators(sanitizedText, compiled, structuredObservations, existingIndicators, previousCanaryDomain) {
+    function extractIndicators(sanitizedText, compiled, structuredObservations, existingIndicators, previousCanaryDomain, sensitiveTerms) {
       const structMap = {};
       if (Array.isArray(structuredObservations)) {
         for (const item of structuredObservations) {
           if (!item || !compiled.indicatorsById[item.id]) continue;
           const st = item.status;
           if (st !== "present" && st !== "absent" && st !== "unknown") continue;
-          const conf = st === "unknown" ? 0.0 : roundTo(Number(item.confidence ?? 0.85), 4);
+          const rawConf = item.confidence ?? 0.85;
+          if (typeof rawConf !== "number" || !Number.isFinite(rawConf)) continue;
+          if (st !== "unknown" && (rawConf <= 0 || rawConf > 1)) continue;
+          const conf = st === "unknown" ? 0.0 : roundTo(rawConf, 4);
+          const rawEv = String(item.evidence || "").trim();
+          const cleanEv = rawEv ? sanitizeText(rawEv, sensitiveTerms).sanitized_text : "";
           structMap[item.id] = {
             id: item.id,
             status: st,
             confidence: conf,
-            evidence: String(item.evidence || "").trim()
+            evidence: cleanEv
           };
         }
       }
@@ -1895,8 +1899,9 @@
         if (!ind) continue;
         const st = state.status || "unknown";
         if (st !== "present" && st !== "absent") continue;
-        const conf = Number(state.confidence || 0);
-        if (conf <= 0) continue;
+        const rawConf = state.confidence ?? 0;
+        const conf = typeof rawConf === "number" ? rawConf : Number(rawConf);
+        if (typeof rawConf === "boolean" || !Number.isFinite(conf) || conf <= 0 || conf > 1) continue;
 
         if (st === "present") presentCount += 1;
         else absentCount += 1;
@@ -1917,13 +1922,15 @@
         items.forEach((row, idx) => {
           const rankIdx = idx + 1;
           const damping = 1.0 / Math.sqrt(rankIdx);
+          const rawDeltas = {};
           const logDeltas = {};
           for (const h of HYPOTHESIS_IDS) {
             const delta = damping * Math.log(row.effLikes[h]);
             logPosteriors[h] += delta;
+            rawDeltas[h] = delta;
             logDeltas[h] = roundTo(delta, 4);
           }
-          const deltaVals = HYPOTHESIS_IDS.map((h) => logDeltas[h]);
+          const rawDeltaVals = HYPOTHESIS_IDS.map((h) => rawDeltas[h]);
           const ind = compiled.indicatorsById[row.indId];
           driverRecords.push({
             id: row.indId,
@@ -1938,7 +1945,7 @@
             damping_rank: rankIdx,
             damping_factor: roundTo(damping, 4),
             log_likelihood_deltas: logDeltas,
-            impact_spread: roundTo(Math.max(...deltaVals) - Math.min(...deltaVals), 4)
+            impact_spread: roundTo(Math.max(...rawDeltaVals) - Math.min(...rawDeltaVals), 4)
           });
         });
       }
@@ -2075,7 +2082,7 @@
       const coreCovered = riskSnapshot.confidence.core_tiers_covered;
 
       if (uncoveredAll.length === 0 && urgentPending.length === 0) return null;
-      if (coreCovered >= 4 && maxPost >= 0.92 && urgentPending.length === 0 && uncoveredAll.length === 0) return null;
+      if (coreCovered >= 4 && maxPost >= 0.92 && urgentPending.length === 0) return null;
 
       for (const pid of pending) {
         const meta = probesMap[pid];
@@ -2145,13 +2152,31 @@
     }
 
     function processBrowserTurn(session, narrative, structuredObservations, compiled) {
-      const san = sanitizeText(narrative, session.sensitive_terms);
+      const sensitiveTerms = session.sensitive_terms || [];
+      const san = sanitizeText(narrative, sensitiveTerms);
+      let totalRedactions = san.redaction_count;
+      const mergedCategories = Object.assign({}, san.redacted_categories);
+      let sanitizedObs = structuredObservations;
+      if (Array.isArray(structuredObservations)) {
+        sanitizedObs = structuredObservations.map((entry) => {
+          if (entry && typeof entry === "object" && typeof entry.evidence === "string" && entry.evidence) {
+            const evSan = sanitizeText(entry.evidence, sensitiveTerms);
+            totalRedactions += evSan.redaction_count;
+            for (const [k, v] of Object.entries(evSan.redacted_categories)) {
+              mergedCategories[k] = (mergedCategories[k] || 0) + v;
+            }
+            return Object.assign({}, entry, { evidence: evSan.sanitized_text });
+          }
+          return entry;
+        });
+      }
       const extraction = extractIndicators(
         san.sanitized_text,
         compiled,
-        structuredObservations,
+        sanitizedObs,
         session.indicators,
-        session.inferred_canary_domain
+        session.inferred_canary_domain,
+        sensitiveTerms
       );
 
       const covered = new Set(session.covered_tiers || []);
@@ -2179,7 +2204,7 @@
       const now = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
       const nextSession = Object.assign({}, session, {
         turn_count: (session.turn_count || 0) + 1,
-        redaction_count: (session.redaction_count || 0) + san.redaction_count,
+        redaction_count: (session.redaction_count || 0) + totalRedactions,
         updated_at: now,
         covered_tiers: Array.from(covered).sort(),
         indicators: extraction.merged_indicators,
@@ -2191,7 +2216,7 @@
           timestamp: now,
           sanitized_excerpt: makeSafeExcerpt(san.sanitized_text),
           matched_indicator_ids: extraction.turn_matches.map((m) => m.id),
-          redactions_in_turn: san.redaction_count
+          redactions_in_turn: totalRedactions
         }])
       });
 
@@ -2218,8 +2243,8 @@
         turn_analysis: {
           turn: nextSession.turn_count,
           sanitized_excerpt: makeSafeExcerpt(san.sanitized_text),
-          redactions_applied: san.redaction_count,
-          redacted_categories: san.redacted_categories,
+          redactions_applied: totalRedactions,
+          redacted_categories: mergedCategories,
           matched_indicators: extraction.turn_matches,
           triggered_dynamic_rules: extraction.triggered_rules.map((r) => ({
             rule_id: r.rule_id,
@@ -3231,20 +3256,46 @@
 
       const vs = compileShader(gl.VERTEX_SHADER, vsSrc);
       const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc);
-      if (!vs || !fs) { gl = null; return false; }
+      if (!vs || !fs) {
+        gl = null;
+        glProg = null;
+        rendererMode = "Software 3D";
+        glCanvas.style.visibility = "hidden";
+        return false;
+      }
 
       glProg = gl.createProgram();
       gl.attachShader(glProg, vs);
       gl.attachShader(glProg, fs);
       gl.linkProgram(glProg);
-      if (!gl.getProgramParameter(glProg, gl.LINK_STATUS)) { gl = null; return false; }
+      if (!gl.getProgramParameter(glProg, gl.LINK_STATUS)) {
+        gl = null;
+        glProg = null;
+        rendererMode = "Software 3D";
+        glCanvas.style.visibility = "hidden";
+        return false;
+      }
 
       glBuf = gl.createBuffer();
       rendererMode = "WebGL";
+      glCanvas.style.visibility = "visible";
       return true;
     }
 
-    initWebGL();
+    glCanvas.addEventListener("webglcontextlost", (e) => {
+      e.preventDefault();
+      gl = null;
+      glProg = null;
+      rendererMode = "Software 3D";
+      glCanvas.style.visibility = "hidden";
+      const lbl = document.getElementById("renderer-mode-label");
+      if (lbl) lbl.textContent = rendererMode;
+      draw3DFrame();
+    });
+
+    if (!initWebGL()) {
+      glCanvas.style.visibility = "hidden";
+    }
     document.getElementById("renderer-mode-label").textContent = rendererMode;
 
     let cachedScene = null;
@@ -3357,11 +3408,8 @@
         drawBatch(cachedScene.transTris, false);
         gl.depthMask(true);
       } else {
-        // Full-Fidelity Software 3D Projection Fallback (identical geometry + Phong lighting)
-        const swCtx = glCanvas.getContext("2d");
-        swCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        swCtx.clearRect(0, 0, cssW, cssH);
-
+        // Full-Fidelity Software 3D Projection Fallback drawn onto overlayCanvas 2D ctx
+        // (avoids calling getContext("2d") on a WebGL-bound glCanvas, which returns null).
         const allTris = cachedScene.opaqueTris.concat(cachedScene.transTris);
         const projected = [];
         for (const tri of allTris) {
@@ -3375,13 +3423,13 @@
         projected.sort((u, v) => v.depth - u.depth);
 
         for (const item of projected) {
-          swCtx.beginPath();
-          swCtx.moveTo(item.pa.sx, item.pa.sy);
-          swCtx.lineTo(item.pb.sx, item.pb.sy);
-          swCtx.lineTo(item.pc.sx, item.pc.sy);
-          swCtx.closePath();
-          swCtx.fillStyle = shadeFaceSoftware(item.tri, eye, isLight);
-          swCtx.fill();
+          ctx.beginPath();
+          ctx.moveTo(item.pa.sx, item.pa.sy);
+          ctx.lineTo(item.pb.sx, item.pb.sy);
+          ctx.lineTo(item.pc.sx, item.pc.sy);
+          ctx.closePath();
+          ctx.fillStyle = shadeFaceSoftware(item.tri, eye, isLight);
+          ctx.fill();
         }
       }
 
@@ -3518,13 +3566,13 @@
       let html = "";
       if (n.kind === "indicator") {
         const { ind, stRec, drv } = n.data;
-        const st = stRec ? stRec.status.toUpperCase() : "UNASSESSED";
-        html = `<div class="mono" style="font-weight:600;margin-bottom:3px">${ind.id} | ${st}</div>`
+        const st = stRec && stRec.status ? String(stRec.status).toUpperCase() : "UNASSESSED";
+        html = `<div class="mono" style="font-weight:600;margin-bottom:3px">${escapeHtml(ind.id)} | ${escapeHtml(st)}</div>`
           + `<div style="margin-bottom:4px">${escapeHtml(ind.name)}</div>`
-          + `<div class="mono" style="font-size:10px;color:var(--text-secondary)">${escapeHtml(ind.stage_mapping)} | Wt ${ind.severity_weight.toFixed(1)}</div>`;
+          + `<div class="mono" style="font-size:10px;color:var(--text-secondary)">${escapeHtml(ind.stage_mapping)} | Wt ${(Number(ind.severity_weight) || 0).toFixed(1)}</div>`;
         if (drv) {
           html += `<div class="mono" style="font-size:10.5px;margin-top:5px;border-top:1px solid var(--border-subtle);padding-top:4px">`
-            + `Conf ${drv.confidence.toFixed(2)} | Damp ${drv.damping_factor.toFixed(2)} | Spread ${drv.impact_spread.toFixed(2)}<br>`
+            + `Conf ${(Number(drv.confidence) || 0).toFixed(2)} | Damp ${(Number(drv.damping_factor) || 0).toFixed(2)} | Spread ${(Number(drv.impact_spread) || 0).toFixed(2)}<br>`
             + `dT1 ${fmtSigned(drv.log_likelihood_deltas.tier_1_benign)} | dT2 ${fmtSigned(drv.log_likelihood_deltas.tier_2_commercial_fraud)} | dT3 ${fmtSigned(drv.log_likelihood_deltas.tier_3_ci_honeypot)}`
             + `</div>`;
         }
@@ -3533,9 +3581,9 @@
         html = `<div class="mono" style="font-weight:600;margin-bottom:3px">${escapeHtml(tb.label)}</div>`
           + `<div class="mono" style="font-size:10.5px;color:var(--text-secondary)">`
           + `Status: ${tb.covered ? "Assessed" : "UNASSESSED BLIND SPOT"}<br>`
-          + `Risk Index: ${tb.risk_index.toFixed(1)} / 100.0<br>`
-          + `Active: ${tb.active_indicators.join(", ") || "None"}<br>`
-          + `Absent: ${tb.disconfirming_indicators.join(", ") || "None"}`
+          + `Risk Index: ${(Number(tb.risk_index) || 0).toFixed(1)} / 100.0<br>`
+          + `Active: ${escapeHtml((tb.active_indicators || []).join(", ") || "None")}<br>`
+          + `Absent: ${escapeHtml((tb.disconfirming_indicators || []).join(", ") || "None")}`
           + `</div>`;
       }
       tip.innerHTML = html;
@@ -3796,7 +3844,7 @@
       if (trajHoverIdx !== null) {
         state.selectedTurnIndex = state.selectedTurnIndex === trajHoverIdx ? null : trajHoverIdx;
         drawTrajectoryChart();
-        renderTurnLog();
+        renderTurnLog(getActiveDataset());
         rebuild3DScene();
       }
     });
@@ -3805,11 +3853,12 @@
        5. DOM RENDERING FUNCTIONS (KPIs, Tiers, Heatmap, Turns, 32-Table, CM)
        ========================================================================= */
     function escapeHtml(str) {
-      return String(str || "")
+      return String(str ?? "")
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;");
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
     }
 
     function fmtSigned(val) {
@@ -3896,9 +3945,10 @@
       document.getElementById("kpi-dominant-prob").textContent = (domProb * 100).toFixed(2) + "%";
       document.getElementById("kpi-risk-profile").textContent = rep.risk_profile;
 
-      const p1 = (p.tier_1_benign * 100).toFixed(2);
-      const p2 = (p.tier_2_commercial_fraud * 100).toFixed(2);
-      const p3 = (p.tier_3_ci_honeypot * 100).toFixed(2);
+      const clampPct = (v) => Math.max(0, Math.min(100, Number(v) || 0)).toFixed(2);
+      const p1 = clampPct(p.tier_1_benign * 100);
+      const p2 = clampPct(p.tier_2_commercial_fraud * 100);
+      const p3 = clampPct(p.tier_3_ci_honeypot * 100);
       document.getElementById("kpi-p-t1").textContent = p1 + "%";
       document.getElementById("kpi-p-t2").textContent = p2 + "%";
       document.getElementById("kpi-p-t3").textContent = p3 + "%";
@@ -3951,22 +4001,23 @@
       const container = document.getElementById("tier-profile-list");
       container.innerHTML = (ds.report.tier_breakdown || []).map((tb) => {
         const isSel = state.selectedTierId === tb.tier_id;
+        const riskIdx = Math.max(0, Math.min(100, Number(tb.risk_index) || 0));
         const fillColor = !tb.covered
           ? "transparent"
-          : tb.risk_index >= 65
+          : riskIdx >= 65
             ? (tb.tier_id === "tier_6_financial" ? "var(--c-amber)" : "var(--c-rose)")
-            : tb.risk_index >= 20
+            : riskIdx >= 20
               ? "var(--c-amber)"
-              : tb.disconfirming_indicators.length > 0 ? "var(--c-emerald)" : "var(--c-teal)";
+              : (tb.disconfirming_indicators || []).length > 0 ? "var(--c-emerald)" : "var(--c-teal)";
 
         const countText = !tb.covered
           ? '<span class="tone-amber">BLIND</span>'
-          : `+${tb.active_indicators.length} / -${tb.disconfirming_indicators.length}`;
+          : `+${(tb.active_indicators || []).length} / -${(tb.disconfirming_indicators || []).length}`;
 
-        return `<div class="tier-row${isSel ? " selected" : ""}" data-tier-id="${tb.tier_id}" title="Click to filter by ${escapeHtml(tb.label)}">`
+        return `<div class="tier-row${isSel ? " selected" : ""}" data-tier-id="${escapeHtml(tb.tier_id)}" title="Click to filter by ${escapeHtml(tb.label)}">`
           + `<span class="tier-name">${escapeHtml(TIER_SHORT[tb.tier_id] || tb.label)}</span>`
-          + `<div class="tier-bar-track${tb.covered ? "" : " blind-spot"}"><div class="tier-bar-fill" style="width:${tb.risk_index}%;background:${fillColor}"></div></div>`
-          + `<span class="num">${tb.covered ? tb.risk_index.toFixed(1) : "--"}</span>`
+          + `<div class="tier-bar-track${tb.covered ? "" : " blind-spot"}"><div class="tier-bar-fill" style="width:${riskIdx}%;background:${fillColor}"></div></div>`
+          + `<span class="num">${tb.covered ? riskIdx.toFixed(1) : "--"}</span>`
           + `<span class="num" style="font-size:10.5px;color:var(--text-secondary)">${countText}</span>`
           + `</div>`;
       }).join("");
@@ -4019,8 +4070,8 @@
         const d1 = r.log_likelihood_deltas.tier_1_benign;
         const d2 = r.log_likelihood_deltas.tier_2_commercial_fraud;
         const d3 = r.log_likelihood_deltas.tier_3_ci_honeypot;
-        return `<tr class="${isSel ? "row-selected" : ""}" data-ind-id="${r.id}" style="cursor:pointer">`
-          + `<td class="mono" style="font-weight:600">${r.id}</td>`
+        return `<tr class="${isSel ? "row-selected" : ""}" data-ind-id="${escapeHtml(r.id)}" style="cursor:pointer">`
+          + `<td class="mono" style="font-weight:600">${escapeHtml(r.id)}</td>`
           + `<td class="prose-cell">${escapeHtml(r.name)}</td>`
           + `<td>${stTag}</td>`
           + `<td class="num">${r.damping_factor !== null ? r.damping_factor.toFixed(2) : "--"}</td>`
@@ -4041,6 +4092,8 @@
     }
 
     function renderTurnLog(ds) {
+      ds = ds || getActiveDataset();
+      if (!ds) return;
       const list = document.getElementById("turn-log-list");
       const traj = ds.trajectory || [];
       const realTurns = Math.max(0, traj.length - 1);
@@ -4052,15 +4105,16 @@
         const p = t.posteriors;
         const matched = (t.matched_indicators || []).map((m) => {
           const cls = m.status === "present" ? "tone-rose" : "tone-emerald";
-          return `<span class="${cls}">${m.status === "present" ? "+" : "-"}${m.id}</span>`;
+          return `<span class="${cls}">${m.status === "present" ? "+" : "-"}${escapeHtml(m.id)}</span>`;
         }).join(" ");
         const rules = (t.triggered_dynamic_rules || []).map((r) => `<span class="state-tag indigo">${escapeHtml(r.rule_id)}</span>`).join(" ");
-        const redTag = t.redactions_applied > 0
-          ? `<span class="state-tag amber">${t.redactions_applied} REDACTED</span>`
+        const redCount = Number(t.redactions_applied) || 0;
+        const redTag = redCount > 0
+          ? `<span class="state-tag amber">${redCount} REDACTED</span>`
           : "";
 
         const nextProbeText = t.next_probe
-          ? `<div style="margin-top:5px;font-size:11px;color:var(--text-secondary)"><span class="mono">Next Probe (${t.next_probe.probe_id}):</span> ${escapeHtml(t.next_probe.question)}</div>`
+          ? `<div style="margin-top:5px;font-size:11px;color:var(--text-secondary)"><span class="mono">Next Probe (${escapeHtml(t.next_probe.probe_id)}):</span> ${escapeHtml(t.next_probe.question)}</div>`
           : "";
 
         return `<div class="turn-item${isSel ? " turn-active" : ""}" data-turn-idx="${idx}">`
@@ -4155,7 +4209,7 @@
         let statusCell;
         if (state.whatIfEnabled) {
           const stCls = r.status === "present" ? "tone-rose" : r.status === "absent" ? "tone-emerald" : "tone-muted";
-          statusCell = `<button type="button" class="whatif-btn ${stCls}" data-whatif-id="${r.id}">${r.status.toUpperCase()}</button>`;
+          statusCell = `<button type="button" class="whatif-btn ${stCls}" data-whatif-id="${escapeHtml(r.id)}">${escapeHtml(String(r.status || "").toUpperCase())}</button>`;
         } else {
           statusCell = r.status === "present"
             ? `<span class="state-tag rose">PRESENT${r.conflict ? "*" : ""}</span>`
@@ -4164,8 +4218,8 @@
               : '<span class="state-tag nominal">UNASSESSED</span>';
         }
 
-        return `<tr class="${isSel ? "row-selected" : ""}" data-ind-id="${r.id}">`
-          + `<td class="mono" style="font-weight:600;cursor:pointer">${r.id}</td>`
+        return `<tr class="${isSel ? "row-selected" : ""}" data-ind-id="${escapeHtml(r.id)}">`
+          + `<td class="mono" style="font-weight:600;cursor:pointer">${escapeHtml(r.id)}</td>`
           + `<td style="white-space:nowrap">${escapeHtml(r.tierShort)}</td>`
           + `<td class="prose-cell" style="white-space:nowrap;font-size:11.5px;color:var(--text-secondary)">${escapeHtml(r.stage.replace(/^Stage \d+: /, "S" + (r.stage.match(/\d/) || [""])[0] + " "))}</td>`
           + `<td class="prose-cell">${escapeHtml(r.name)}</td>`
@@ -4243,10 +4297,11 @@
         const ind = COMPILED.indicatorsById[state.selectedIndicatorId];
         const stRec = ds.indicator_states ? ds.indicator_states[ind.id] : null;
         const drv = (ds.all_drivers || []).find((d) => d.id === ind.id);
+        const stLabel = stRec && stRec.status ? String(stRec.status).toUpperCase() : "UNASSESSED";
         const detail = drv
-          ? `Status ${stRec.status.toUpperCase()} | Conf ${drv.confidence.toFixed(2)} | Damp ${drv.damping_factor.toFixed(2)} | dT1 ${fmtSigned(drv.log_likelihood_deltas.tier_1_benign)} | dT2 ${fmtSigned(drv.log_likelihood_deltas.tier_2_commercial_fraud)} | dT3 ${fmtSigned(drv.log_likelihood_deltas.tier_3_ci_honeypot)}`
+          ? `Status ${stLabel} | Conf ${(Number(drv.confidence) || 0).toFixed(2)} | Damp ${(Number(drv.damping_factor) || 0).toFixed(2)} | dT1 ${fmtSigned(drv.log_likelihood_deltas.tier_1_benign)} | dT2 ${fmtSigned(drv.log_likelihood_deltas.tier_2_commercial_fraud)} | dT3 ${fmtSigned(drv.log_likelihood_deltas.tier_3_ci_honeypot)}`
           : "Unassessed in this session";
-        box.firstElementChild.innerHTML = `<strong class="mono">${ind.id}</strong> ${escapeHtml(ind.name)} - <span class="mono" style="font-size:11px;color:var(--text-secondary)">${detail}</span>`;
+        box.firstElementChild.innerHTML = `<strong class="mono">${escapeHtml(ind.id)}</strong> ${escapeHtml(ind.name)} - <span class="mono" style="font-size:11px;color:var(--text-secondary)">${escapeHtml(detail)}</span>`;
         clearBtn.style.display = "inline-flex";
       } else if (state.selectedTierId && COMPILED.tiersById[state.selectedTierId]) {
         box.firstElementChild.innerHTML = `Filtered to dimension: <strong>${escapeHtml(COMPILED.tiersById[state.selectedTierId].label)}</strong>`;
@@ -4393,9 +4448,9 @@
         const cur = existing ? existing.status : "unknown";
         quickConfirmState[ind.id] = "unknown";
         return `<div class="quick-confirm-row">`
-          + `<span class="mono" style="font-weight:600">${ind.id}</span>`
-          + `<span>${escapeHtml(ind.name)}${existing ? ` <span class="mono" style="font-size:10px;color:var(--text-secondary)">(${cur})</span>` : ""}</span>`
-          + `<div class="tri-seg" data-qc-id="${ind.id}">`
+          + `<span class="mono" style="font-weight:600">${escapeHtml(ind.id)}</span>`
+          + `<span>${escapeHtml(ind.name)}${existing ? ` <span class="mono" style="font-size:10px;color:var(--text-secondary)">(${escapeHtml(cur)})</span>` : ""}</span>`
+          + `<div class="tri-seg" data-qc-id="${escapeHtml(ind.id)}">`
           + `<button type="button" data-val="unknown" class="sel-unknown">--</button>`
           + `<button type="button" data-val="present">Obs</button>`
           + `<button type="button" data-val="absent">Abs</button>`
@@ -4503,7 +4558,18 @@
     function submitInterviewTurn() {
       if (!state.interviewSession) return;
       const narrativeEl = document.getElementById("interview-narrative");
-      const rawText = narrativeEl.value.trim();
+      const rawInput = narrativeEl.value;
+      if (rawInput.includes("\u0000")) {
+        document.getElementById("interview-feedback-note").textContent =
+          "Narrative input contains illegal null byte characters and was rejected.";
+        return;
+      }
+      const rawText = rawInput.trim();
+      if (rawText.length > 20000) {
+        document.getElementById("interview-feedback-note").textContent =
+          "Narrative input exceeds maximum permitted length of 20,000 characters.";
+        return;
+      }
 
       // Gather scoped quick-confirm observations
       const structuredObs = [];
@@ -4641,11 +4707,12 @@
 
       // Case A: Ephemeral session.json from scripts/honeypot_cli.py
       if (obj && obj.session_id && obj.indicators && obj.asked_probe_ids) {
-        const rep = buildReportFromSession(obj, COMPILED, false);
-        const priors = COMPILED.taxonomy.prior_profiles[obj.risk_profile || "standard"];
+        const profile = COMPILED.taxonomy.prior_profiles[obj.risk_profile] ? obj.risk_profile : "standard";
+        const rep = buildReportFromSession(Object.assign({}, obj, { risk_profile: profile }), COMPILED, false);
+        const priors = COMPILED.taxonomy.prior_profiles[profile];
         const traj = [{
           turn: 0, label: "Prior", timestamp: obj.created_at,
-          sanitized_excerpt: `Baseline prior profile (${obj.risk_profile || "standard"}).`,
+          sanitized_excerpt: `Baseline prior profile (${profile}).`,
           posteriors: priors, composite_risk_score: roundTo((1 - priors.tier_1_benign) * 35, 1),
           matched_indicators: [], triggered_dynamic_rules: [], redactions_applied: 0, redacted_categories: {},
           probe_asked: null, next_probe: null
@@ -4661,7 +4728,7 @@
               matched.push(obj.indicators[mid]);
             }
           }
-          const snap = scoreIndicators(cumInds, COMPILED, obj.risk_profile || "standard", Array.from(cumTiers));
+          const snap = scoreIndicators(cumInds, COMPILED, profile, Array.from(cumTiers));
           traj.push({
             turn: th.turn, label: "Turn " + th.turn, timestamp: th.timestamp,
             sanitized_excerpt: th.sanitized_excerpt, posteriors: snap.posteriors,
@@ -4676,7 +4743,7 @@
           id: "imported_session_" + obj.session_id,
           label: `${filename} (${obj.session_id})`,
           source_type: "imported_report",
-          risk_profile: obj.risk_profile || "standard",
+          risk_profile: profile,
           session_id: obj.session_id,
           stage: obj.stage || "completed",
           generated_at: rep.generated_at,
@@ -4693,8 +4760,8 @@
       }
       // Case B: Finalized report.json from scripts/honeypot_cli.py generate-report
       else if (obj && obj.posteriors && obj.tier_breakdown && obj.classification) {
-        const profile = obj.risk_profile || "standard";
-        const priors = COMPILED.taxonomy.prior_profiles[profile] || COMPILED.taxonomy.prior_profiles.standard;
+        const profile = COMPILED.taxonomy.prior_profiles[obj.risk_profile] ? obj.risk_profile : "standard";
+        const priors = COMPILED.taxonomy.prior_profiles[profile];
         const indStates = {};
         for (const tb of obj.tier_breakdown || []) {
           for (const id of tb.active_indicators || []) {
@@ -4780,7 +4847,9 @@
       const sseParam = new URLSearchParams(window.location.search).get("sse");
       if (!sseParam || typeof EventSource === "undefined") return;
       try {
-        const es = new EventSource(sseParam);
+        const resolved = new URL(sseParam, window.location.href);
+        if (resolved.origin !== window.location.origin) return;
+        const es = new EventSource(resolved.href);
         es.onmessage = (evt) => {
           try {
             const parsed = JSON.parse(evt.data);
