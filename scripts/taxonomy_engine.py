@@ -23,6 +23,8 @@ logger = logging.getLogger("honeypot_skill.taxonomy")
 
 EXPECTED_INDICATOR_COUNT = 32
 VALID_STATUSES = frozenset({"present", "absent", "unknown"})
+_REGEX_CONFLICT_CONFIDENCE = 0.45
+_REGEX_MATCH_CONFIDENCE = 0.80
 HYPOTHESIS_IDS = (
     "tier_1_benign",
     "tier_2_commercial_fraud",
@@ -125,12 +127,20 @@ def _parse_asset_float(value: Any, label: str) -> float:
     return fval
 
 
+def _require_non_empty_str(mapping: dict[str, Any], key: str, context: str) -> str:
+    """Ensure mapping[key] is a non-empty string or raise TaxonomyError."""
+    value = mapping.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise TaxonomyError(f"{context} missing non-empty '{key}'.")
+    return value
+
+
 def _load_json_file(path: Path, label: str) -> dict[str, Any]:
     """Read and parse a JSON asset file with explicit error reporting."""
-    if not path.is_file():
-        raise TaxonomyError(f"Required {label} asset file not found: {path}")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, IsADirectoryError) as exc:
+        raise TaxonomyError(f"Required {label} asset file not found: {path}") from exc
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise TaxonomyError(f"Failed to parse {label} JSON ({path}): {exc}") from exc
     if not isinstance(data, dict):
@@ -168,24 +178,7 @@ def _validate_report_template(template_text: str) -> None:
         ) from exc
 
 
-def load_and_validate_assets(assets_dir: str | Path | None = None) -> LoadedAssets:
-    """Load and validate all declarative JSON/template assets."""
-    resolved_dir = get_assets_dir(assets_dir)
-    taxonomy = _load_json_file(resolved_dir / "indicators_taxonomy.json", "taxonomy")
-    probes_cfg = _load_json_file(
-        resolved_dir / "probes_and_countermeasures.json", "probes and countermeasures"
-    )
-
-    template_path = resolved_dir / "report_template.md"
-    if not template_path.is_file():
-        raise TaxonomyError(f"Required report template not found: {template_path}")
-    try:
-        report_template = template_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise TaxonomyError(f"Failed to read report template ({template_path}): {exc}") from exc
-    _validate_report_template(report_template)
-
-    # Validate hypotheses metadata matches HYPOTHESIS_IDS.
+def _validate_hypotheses(taxonomy: dict[str, Any]) -> None:
     hypotheses = taxonomy.get("hypotheses")
     if not isinstance(hypotheses, list):
         raise TaxonomyError(f"Taxonomy must define 'hypotheses' list for {HYPOTHESIS_IDS}.")
@@ -196,15 +189,14 @@ def load_and_validate_assets(assets_dir: str | Path | None = None) -> LoadedAsse
         h_id = hyp.get("id")
         if not isinstance(h_id, str) or h_id in seen_hyps:
             raise TaxonomyError(f"Duplicate or invalid hypothesis id: {h_id!r}")
-        if not isinstance(hyp.get("label"), str) or not hyp["label"].strip():
-            raise TaxonomyError(f"Hypothesis '{h_id}' missing non-empty 'label'.")
-        if not isinstance(hyp.get("description"), str) or not hyp["description"].strip():
-            raise TaxonomyError(f"Hypothesis '{h_id}' missing non-empty 'description'.")
+        _require_non_empty_str(hyp, "label", f"Hypothesis '{h_id}'")
+        _require_non_empty_str(hyp, "description", f"Hypothesis '{h_id}'")
         seen_hyps.add(h_id)
     if seen_hyps != set(HYPOTHESIS_IDS):
         raise TaxonomyError(f"Taxonomy must define exact hypotheses {HYPOTHESIS_IDS}.")
 
-    # Validate prior profiles sum to 1.0 across all hypotheses.
+
+def _validate_prior_profiles(taxonomy: dict[str, Any]) -> None:
     prior_profiles = taxonomy.get("prior_profiles")
     if not isinstance(prior_profiles, dict) or not prior_profiles:
         raise TaxonomyError("Taxonomy missing valid 'prior_profiles' mapping.")
@@ -215,21 +207,24 @@ def load_and_validate_assets(assets_dir: str | Path | None = None) -> LoadedAsse
             raise TaxonomyError(
                 f"Prior profile '{profile_name}' must define exact hypotheses {HYPOTHESIS_IDS}."
             )
-        parsed_priors: dict[str, float] = {}
+        total = 0.0
         for h_id, prob in priors.items():
             fprob = _parse_asset_float(prob, f"Prior '{profile_name}.{h_id}'")
             if not (0.0 < fprob < 1.0):
                 raise TaxonomyError(
                     f"Prior '{profile_name}.{h_id}' must be strictly between 0 and 1."
                 )
-            parsed_priors[h_id] = fprob
-        total = sum(parsed_priors.values())
+            total += fprob
         if abs(total - 1.0) > 1e-6:
             raise TaxonomyError(
                 f"Prior profile '{profile_name}' probabilities must sum to 1.0 (got {total:.6f})."
             )
 
-    # Validate tiers and baseline probes.
+
+def _validate_tiers_and_probes(
+    taxonomy: dict[str, Any],
+    probes_cfg: dict[str, Any],
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     tiers_list = taxonomy.get("tiers")
     probes_map = probes_cfg.get("probes")
     if not isinstance(tiers_list, list) or not tiers_list:
@@ -237,31 +232,41 @@ def load_and_validate_assets(assets_dir: str | Path | None = None) -> LoadedAsse
     if not isinstance(probes_map, dict) or not probes_map:
         raise TaxonomyError("probes_and_countermeasures.json missing 'probes' mapping.")
 
-    tiers_by_id: dict[str, dict[str, Any]] = {}
+    raw_tiers: dict[str, dict[str, Any]] = {}
     for tier_obj in tiers_list:
         if not isinstance(tier_obj, dict):
             raise TaxonomyError("Each tier entry must be a JSON object.")
         t_id = tier_obj.get("id")
         baseline_probe = tier_obj.get("baseline_probe_id")
-        if not isinstance(t_id, str) or not t_id or t_id in tiers_by_id:
+        if not isinstance(t_id, str) or not t_id or t_id in raw_tiers:
             raise TaxonomyError(f"Duplicate or missing tier id: {t_id!r}")
-        if not isinstance(tier_obj.get("label"), str) or not tier_obj["label"].strip():
-            raise TaxonomyError(f"Tier '{t_id}' missing non-empty 'label'.")
+        _require_non_empty_str(tier_obj, "label", f"Tier '{t_id}'")
         if baseline_probe not in probes_map:
             raise TaxonomyError(
                 f"Tier '{t_id}' references unknown baseline_probe_id '{baseline_probe}'."
             )
-        tiers_by_id[t_id] = tier_obj
+        raw_tiers[t_id] = tier_obj
 
     for p_id, p_meta in probes_map.items():
         if not isinstance(p_meta, dict):
             raise TaxonomyError(f"Probe '{p_id}' must be a JSON object.")
-        if p_meta.get("tier") not in tiers_by_id:
+        if p_meta.get("tier") not in raw_tiers:
             raise TaxonomyError(f"Probe '{p_id}' references unknown tier {p_meta.get('tier')!r}.")
-        if not isinstance(p_meta.get("question"), str) or not p_meta["question"].strip():
-            raise TaxonomyError(f"Probe '{p_id}' missing non-empty 'question'.")
+        _require_non_empty_str(p_meta, "question", f"Probe '{p_id}'")
 
-    # Validate exactly 32 discrete indicators.
+    # Store tiers in canonical priority order so consumers avoid re-sorting on every call.
+    tiers_by_id = {
+        t["id"]: t
+        for t in sorted(raw_tiers.values(), key=lambda t: int(t.get("priority", 99)))
+    }
+    return tiers_by_id, probes_map
+
+
+def _compile_indicators(
+    taxonomy: dict[str, Any],
+    tiers_by_id: dict[str, dict[str, Any]],
+    probes_map: dict[str, Any],
+) -> dict[str, CompiledIndicator]:
     raw_indicators = taxonomy.get("indicators")
     if not isinstance(raw_indicators, list):
         raise TaxonomyError("Taxonomy missing 'indicators' list.")
@@ -311,26 +316,21 @@ def load_and_validate_assets(assets_dir: str | Path | None = None) -> LoadedAsse
                 f"Indicator '{ind_id}' severity_weight={weight} must be within [1.0, 5.0]."
             )
 
-        raw_pos = item.get("positive_patterns", [])
-        raw_neg = item.get("negation_patterns", [])
-        if not isinstance(raw_pos, list) or not all(isinstance(p, str) for p in raw_pos):
-            raise TaxonomyError(
-                f"Indicator '{ind_id}' positive_patterns must be a list of regex strings."
-            )
-        if not isinstance(raw_neg, list) or not all(isinstance(p, str) for p in raw_neg):
-            raise TaxonomyError(
-                f"Indicator '{ind_id}' negation_patterns must be a list of regex strings."
-            )
+        compiled_lists: dict[str, tuple[re.Pattern[str], ...]] = {}
+        for pat_key in ("positive_patterns", "negation_patterns"):
+            raw_pats = item.get(pat_key, [])
+            if not isinstance(raw_pats, list) or not all(isinstance(p, str) for p in raw_pats):
+                raise TaxonomyError(
+                    f"Indicator '{ind_id}' {pat_key} must be a list of regex strings."
+                )
+            try:
+                compiled_lists[pat_key] = tuple(re.compile(p, re.IGNORECASE) for p in raw_pats)
+            except re.error as exc:
+                raise TaxonomyError(
+                    f"Invalid regex pattern in indicator '{ind_id}': {exc}"
+                ) from exc
 
-        try:
-            pos_patterns = tuple(re.compile(p, re.IGNORECASE) for p in raw_pos)
-            neg_patterns = tuple(re.compile(p, re.IGNORECASE) for p in raw_neg)
-        except re.error as exc:
-            raise TaxonomyError(
-                f"Invalid regex pattern in indicator '{ind_id}': {exc}"
-            ) from exc
-
-        if not pos_patterns:
+        if not compiled_lists["positive_patterns"]:
             raise TaxonomyError(
                 f"Indicator '{ind_id}' must define at least one positive_patterns regex."
             )
@@ -343,16 +343,24 @@ def load_and_validate_assets(assets_dir: str | Path | None = None) -> LoadedAsse
             description=str(item.get("description", "")),
             severity_weight=weight,
             likelihoods=parsed_likelihoods,
-            positive_patterns=pos_patterns,
-            negation_patterns=neg_patterns,
+            positive_patterns=compiled_lists["positive_patterns"],
+            negation_patterns=compiled_lists["negation_patterns"],
             followup_probe_id=followup_id,
             dynamic_action=str(item.get("dynamic_action", "")),
         )
+    return indicators_by_id
 
-    # Validate dynamic follow-up rules reference known indicators and probes.
+
+def _validate_dynamic_rules(
+    probes_cfg: dict[str, Any],
+    indicators_by_id: dict[str, CompiledIndicator],
+    probes_map: dict[str, Any],
+) -> None:
     dynamic_rules = probes_cfg.get("dynamic_followup_rules", [])
     if not isinstance(dynamic_rules, list):
-        raise TaxonomyError("probes_and_countermeasures.json 'dynamic_followup_rules' must be a list.")
+        raise TaxonomyError(
+            "probes_and_countermeasures.json 'dynamic_followup_rules' must be a list."
+        )
     for rule in dynamic_rules:
         if not isinstance(rule, dict):
             raise TaxonomyError("Each dynamic follow-up rule must be a JSON object.")
@@ -360,12 +368,13 @@ def load_and_validate_assets(assets_dir: str | Path | None = None) -> LoadedAsse
         if not isinstance(r_id, str) or not r_id:
             raise TaxonomyError("Dynamic follow-up rule missing 'rule_id'.")
         for field in ("vector_label", "next_action"):
-            if not isinstance(rule.get(field), str) or not rule[field].strip():
-                raise TaxonomyError(f"Dynamic rule '{r_id}' missing non-empty '{field}'.")
+            _require_non_empty_str(rule, field, f"Dynamic rule '{r_id}'")
         trig_list = rule.get("trigger_indicators", [])
         prio_list = rule.get("priority_probes", [])
         if not isinstance(trig_list, list) or not isinstance(prio_list, list):
-            raise TaxonomyError(f"Dynamic rule '{r_id}' triggers and priority_probes must be lists.")
+            raise TaxonomyError(
+                f"Dynamic rule '{r_id}' triggers and priority_probes must be lists."
+            )
         for ind_id in trig_list:
             if ind_id not in indicators_by_id:
                 raise TaxonomyError(
@@ -377,7 +386,11 @@ def load_and_validate_assets(assets_dir: str | Path | None = None) -> LoadedAsse
                     f"Dynamic rule '{r_id}' references unknown probe '{p_id}'."
                 )
 
-    # Validate inception prompt, countermeasures, canary protocols, and legal disclaimer.
+
+def _validate_probes_metadata(
+    probes_cfg: dict[str, Any],
+    tiers_by_id: dict[str, dict[str, Any]],
+) -> None:
     inception = probes_cfg.get("inception_prompt")
     if (
         not isinstance(inception, dict)
@@ -397,8 +410,7 @@ def load_and_validate_assets(assets_dir: str | Path | None = None) -> LoadedAsse
     for h_id, cm in countermeasures.items():
         if not isinstance(cm, dict):
             raise TaxonomyError(f"Countermeasure block '{h_id}' must be an object.")
-        if not isinstance(cm.get("posture_summary"), str) or not cm["posture_summary"].strip():
-            raise TaxonomyError(f"Countermeasure '{h_id}' missing non-empty 'posture_summary'.")
+        _require_non_empty_str(cm, "posture_summary", f"Countermeasure '{h_id}'")
         phases = cm.get("phases")
         if not isinstance(phases, list) or not phases:
             raise TaxonomyError(f"Countermeasure '{h_id}' must define a non-empty 'phases' list.")
@@ -406,10 +418,7 @@ def load_and_validate_assets(assets_dir: str | Path | None = None) -> LoadedAsse
             if not isinstance(phase, dict):
                 raise TaxonomyError(f"Countermeasure '{h_id}' phase {idx} must be an object.")
             for key in ("phase", "action", "objective"):
-                if not isinstance(phase.get(key), str) or not phase[key].strip():
-                    raise TaxonomyError(
-                        f"Countermeasure '{h_id}' phase {idx} missing non-empty '{key}'."
-                    )
+                _require_non_empty_str(phase, key, f"Countermeasure '{h_id}' phase {idx}")
 
     canary = probes_cfg.get("canary_protocols")
     if not isinstance(canary, dict) or "general_operations" not in canary:
@@ -420,14 +429,34 @@ def load_and_validate_assets(assets_dir: str | Path | None = None) -> LoadedAsse
         if not isinstance(c_entry, dict):
             raise TaxonomyError(f"Canary protocol '{domain_key}' must be an object.")
         for key in ("domain_label", "script", "observation_criteria", "safety_guardrail"):
-            if not isinstance(c_entry.get(key), str) or not c_entry[key].strip():
-                raise TaxonomyError(
-                    f"Canary protocol '{domain_key}' missing non-empty '{key}'."
-                )
+            _require_non_empty_str(c_entry, key, f"Canary protocol '{domain_key}'")
 
-    disclaimer = probes_cfg.get("legal_disclaimer")
-    if not isinstance(disclaimer, str) or not disclaimer.strip():
-        raise TaxonomyError("probes_and_countermeasures.json missing non-empty 'legal_disclaimer'.")
+    _require_non_empty_str(probes_cfg, "legal_disclaimer", "probes_and_countermeasures.json")
+
+
+def load_and_validate_assets(assets_dir: str | Path | None = None) -> LoadedAssets:
+    """Load and validate all declarative JSON/template assets."""
+    resolved_dir = get_assets_dir(assets_dir)
+    taxonomy = _load_json_file(resolved_dir / "indicators_taxonomy.json", "taxonomy")
+    probes_cfg = _load_json_file(
+        resolved_dir / "probes_and_countermeasures.json", "probes and countermeasures"
+    )
+
+    template_path = resolved_dir / "report_template.md"
+    try:
+        report_template = template_path.read_text(encoding="utf-8")
+    except (FileNotFoundError, IsADirectoryError) as exc:
+        raise TaxonomyError(f"Required report template not found: {template_path}") from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        raise TaxonomyError(f"Failed to read report template ({template_path}): {exc}") from exc
+    _validate_report_template(report_template)
+
+    _validate_hypotheses(taxonomy)
+    _validate_prior_profiles(taxonomy)
+    tiers_by_id, probes_map = _validate_tiers_and_probes(taxonomy, probes_cfg)
+    indicators_by_id = _compile_indicators(taxonomy, tiers_by_id, probes_map)
+    _validate_dynamic_rules(probes_cfg, indicators_by_id, probes_map)
+    _validate_probes_metadata(probes_cfg, tiers_by_id)
 
     logger.debug("Validated taxonomy with %d indicators.", len(indicators_by_id))
     return LoadedAssets(
@@ -539,6 +568,86 @@ def _has_unnegated_positive_match(
     return False
 
 
+def _evaluate_regex_signal(
+    sanitized_text: str,
+    ind: CompiledIndicator,
+) -> tuple[str | None, float, bool]:
+    """Return (status, confidence, conflict_flagged) from regex patterns alone."""
+    neg_spans = [
+        match.span()
+        for p in ind.negation_patterns
+        for match in p.finditer(sanitized_text)
+    ]
+    neg_hit = bool(neg_spans)
+    pos_hit = _has_unnegated_positive_match(
+        sanitized_text, ind.positive_patterns, neg_spans
+    )
+    if pos_hit and neg_hit:
+        # Conflicting signals within the same turn trigger conservative low-confidence flag.
+        return "present", _REGEX_CONFLICT_CONFIDENCE, True
+    if pos_hit:
+        return "present", _REGEX_MATCH_CONFIDENCE, False
+    if neg_hit:
+        return "absent", _REGEX_MATCH_CONFIDENCE, False
+    return None, 0.0, False
+
+
+def _resolve_turn_indicator(
+    ind: CompiledIndicator,
+    regex_signal: tuple[str | None, float, bool],
+    struct_item: dict[str, Any] | None,
+    prior: dict[str, Any] | None,
+    excerpt: str,
+) -> dict[str, Any] | None:
+    """Merge regex, structured observation, and cross-turn prior state for one indicator."""
+    regex_status, regex_conf, conflict_flagged = regex_signal
+    if struct_item is not None and struct_item["status"] != "unknown":
+        final_status = struct_item["status"]
+        final_conf = struct_item["confidence"]
+        raw_evidence = struct_item["evidence"]
+        evidence_excerpt = make_safe_excerpt(raw_evidence) if raw_evidence else excerpt
+        if regex_status is None:
+            source = "structured"
+        elif regex_status == final_status:
+            source = "hybrid"
+            final_conf = max(final_conf, regex_conf)
+        else:
+            source = "structured"
+            conflict_flagged = True
+    elif regex_status is not None:
+        final_status = regex_status
+        final_conf = regex_conf
+        evidence_excerpt = excerpt
+        source = "regex"
+    else:
+        # Explicit 'unknown' observation clears nothing unless absent from map.
+        return None
+
+    if prior and prior.get("status") in {"present", "absent"}:
+        prior_conf = float(prior.get("confidence", 0.0))
+        if prior["status"] != final_status:
+            conflict_flagged = True
+            # Preserve higher-confidence state on cross-turn contradiction,
+            # preferring explicit structured evidence on ties.
+            if final_conf < prior_conf and source == "regex":
+                final_status = prior["status"]
+                final_conf = prior_conf
+        else:
+            final_conf = max(prior_conf, final_conf)
+            if prior.get("source") != source:
+                source = "hybrid"
+
+    return {
+        "id": ind.id,
+        "tier": ind.tier,
+        "status": final_status,
+        "confidence": round(final_conf, 4),
+        "source": source,
+        "evidence_excerpt": evidence_excerpt,
+        "conflict_flagged": conflict_flagged,
+    }
+
+
 def extract_indicators(
     sanitized_text: str,
     assets: LoadedAssets,
@@ -550,12 +659,24 @@ def extract_indicators(
     """Perform hybrid deterministic regex and structured indicator evaluation.
 
     Returns newly detected indicators, the merged indicator state map, triggered
-    dynamic follow-up rules, newly covered tier IDs, and an inferred Canary domain.
+    dynamic follow-up rules, newly covered tier IDs, inferred Canary domain,
+    and observation-evidence redaction telemetry.
     """
     validated_obs = validate_structured_observations(
         structured_observations, assets.indicators_by_id
     )
-    structured_map = {item["id"]: item for item in validated_obs}
+    structured_map: dict[str, dict[str, Any]] = {}
+    obs_redactions = 0
+    obs_redacted_categories: dict[str, int] = {}
+    for item in validated_obs:
+        raw_ev = item["evidence"]
+        if raw_ev:
+            ev_san = sanitize_text(raw_ev, sensitive_terms=sensitive_terms)
+            obs_redactions += ev_san.redaction_count
+            for cat, cnt in ev_san.redacted_categories.items():
+                obs_redacted_categories[cat] = obs_redacted_categories.get(cat, 0) + cnt
+            item = {**item, "evidence": ev_san.sanitized_text}
+        structured_map[item["id"]] = item
 
     merged: dict[str, dict[str, Any]] = {
         k: dict(v) for k, v in (existing_indicators or {}).items()
@@ -565,92 +686,24 @@ def extract_indicators(
     touched_tiers: set[str] = set()
 
     for ind_id, ind in assets.indicators_by_id.items():
-        neg_spans = [
-            match.span()
-            for p in ind.negation_patterns
-            for match in p.finditer(sanitized_text)
-        ]
-        neg_hit = bool(neg_spans)
-        pos_hit = _has_unnegated_positive_match(
-            sanitized_text, ind.positive_patterns, neg_spans
-        )
+        regex_signal = _evaluate_regex_signal(sanitized_text, ind)
         struct_item = structured_map.get(ind_id)
-
-        regex_status: str | None = None
-        regex_conf = 0.0
-        conflict_flagged = False
-
-        if pos_hit and neg_hit:
-            # Conflicting signals within the same turn trigger conservative low-confidence flag.
-            regex_status = "present"
-            regex_conf = 0.45
-            conflict_flagged = True
-        elif pos_hit:
-            regex_status = "present"
-            regex_conf = 0.80
-        elif neg_hit:
-            regex_status = "absent"
-            regex_conf = 0.80
-
-        if regex_status is None and struct_item is None:
+        if regex_signal[0] is None and struct_item is None:
             continue
-
-        if struct_item is not None and struct_item["status"] != "unknown":
-            final_status = struct_item["status"]
-            final_conf = struct_item["confidence"]
-            raw_struct_ev = struct_item["evidence"]
-            sanitized_struct_ev = (
-                sanitize_text(raw_struct_ev, sensitive_terms=sensitive_terms).sanitized_text
-                if raw_struct_ev
-                else ""
-            )
-            final_evidence = sanitized_struct_ev or excerpt
-            if regex_status is not None and regex_status == final_status:
-                source = "hybrid"
-                final_conf = max(final_conf, regex_conf)
-            elif regex_status is not None and regex_status != final_status:
-                source = "structured"
-                conflict_flagged = True
-            else:
-                source = "structured"
-        elif regex_status is not None:
-            final_status = regex_status
-            final_conf = regex_conf
-            final_evidence = excerpt
-            source = "regex"
-        else:
-            # Explicit 'unknown' observation clears nothing unless absent from map.
+        record = _resolve_turn_indicator(
+            ind=ind,
+            regex_signal=regex_signal,
+            struct_item=struct_item,
+            prior=merged.get(ind_id),
+            excerpt=excerpt,
+        )
+        if record is None:
             continue
-
-        prior = merged.get(ind_id)
-        if prior and prior.get("status") in {"present", "absent"}:
-            if prior["status"] != final_status:
-                conflict_flagged = True
-                # Preserve higher-confidence state on cross-turn contradiction,
-                # preferring explicit structured evidence on ties.
-                prior_conf = float(prior.get("confidence", 0.0))
-                if final_conf < prior_conf and source == "regex":
-                    final_status = prior["status"]
-                    final_conf = prior_conf
-            else:
-                final_conf = max(float(prior.get("confidence", 0.0)), final_conf)
-                if prior.get("source") != source:
-                    source = "hybrid"
-
-        record = {
-            "id": ind_id,
-            "tier": ind.tier,
-            "status": final_status,
-            "confidence": round(final_conf, 4),
-            "source": source,
-            "evidence_excerpt": make_safe_excerpt(final_evidence),
-            "conflict_flagged": conflict_flagged,
-        }
         merged[ind_id] = record
         turn_matches.append(record)
         touched_tiers.add(ind.tier)
 
-    # Identify dynamic follow-up rules activated by present indicators in this turn or session.
+    # Identify dynamic follow-up rules activated by indicators marked present in this turn.
     present_turn_ids = {
         m["id"] for m in turn_matches if m["status"] == "present"
     }
@@ -668,8 +721,7 @@ def extract_indicators(
                 followup_probes.append(ind.followup_probe_id)
 
     for rule in assets.probes_config.get("dynamic_followup_rules", []):
-        triggers = set(rule.get("trigger_indicators", []))
-        if triggers & present_turn_ids:
+        if present_turn_ids.intersection(rule.get("trigger_indicators", ())):
             triggered_rules.append(rule)
             for p_id in rule.get("priority_probes", []):
                 if p_id not in followup_probes:
@@ -688,4 +740,6 @@ def extract_indicators(
         "triggered_rules": triggered_rules,
         "followup_probe_ids": followup_probes,
         "inferred_canary_domain": canary_domain,
+        "observation_redactions": obs_redactions,
+        "observation_redacted_categories": obs_redacted_categories,
     }

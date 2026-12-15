@@ -1576,11 +1576,38 @@
       return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     }
 
+    function utcNowIso() {
+      return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+    }
+
+    function indexById(items) {
+      const map = {};
+      for (const item of items || []) map[item.id] = item;
+      return map;
+    }
+
     function roundTo(val, digits) {
       const m = Math.pow(10, digits);
       const sign = val < 0 ? -1 : 1;
       const res = sign * Math.round((Math.abs(val) + Number.EPSILON) * m) / m;
       return res === 0 ? 0 : res;
+    }
+
+    const _sensitiveTermRegexCache = new Map();
+
+    function getSensitiveTermsRegex(normTerms) {
+      const cacheKey = normTerms.join("\u0000");
+      let re = _sensitiveTermRegexCache.get(cacheKey);
+      if (!re) {
+        if (_sensitiveTermRegexCache.size >= 64) _sensitiveTermRegexCache.clear();
+        re = new RegExp(
+          "(?<![\\p{L}\\p{N}_])(?:" + normTerms.map(escapeRegExp).join("|") + ")(?![\\p{L}\\p{N}_])",
+          "giu"
+        );
+        _sensitiveTermRegexCache.set(cacheKey, re);
+      }
+      re.lastIndex = 0;
+      return re;
     }
 
     function normalizeSensitiveTerms(terms) {
@@ -1605,43 +1632,30 @@
       let current = String(text || "");
       let totalCount = 0;
       const categories = {};
+      const recordRedactions = (token, count) => {
+        if (count > 0) {
+          totalCount += count;
+          categories[token] = (categories[token] || 0) + count;
+        }
+      };
 
       for (const [token, pattern] of REDACTION_RULES) {
-        if (token === "[REDACTED_PHONE]") {
-          let count = 0;
-          current = current.replace(pattern, function (_, lead) {
-            count += 1;
-            return lead + token;
-          });
-          if (count > 0) {
-            totalCount += count;
-            categories[token] = (categories[token] || 0) + count;
-          }
-        } else {
-          let count = 0;
-          current = current.replace(pattern, function () {
-            count += 1;
-            return token;
-          });
-          if (count > 0) {
-            totalCount += count;
-            categories[token] = (categories[token] || 0) + count;
-          }
-        }
+        let count = 0;
+        const replacer = token === "[REDACTED_PHONE]"
+          ? (_, lead) => { count += 1; return lead + token; }
+          : () => { count += 1; return token; };
+        current = current.replace(pattern, replacer);
+        recordRedactions(token, count);
       }
 
       const normTerms = normalizeSensitiveTerms(sensitiveTerms);
-      for (const term of normTerms) {
-        const re = new RegExp("(?<![\\p{L}\\p{N}_])" + escapeRegExp(term) + "(?![\\p{L}\\p{N}_])", "giu");
+      if (normTerms.length > 0) {
         let count = 0;
-        current = current.replace(re, function () {
+        current = current.replace(getSensitiveTermsRegex(normTerms), () => {
           count += 1;
           return "[REDACTED_ENTITY]";
         });
-        if (count > 0) {
-          totalCount += count;
-          categories["[REDACTED_ENTITY]"] = (categories["[REDACTED_ENTITY]"] || 0) + count;
-        }
+        recordRedactions("[REDACTED_ENTITY]", count);
       }
 
       return {
@@ -1662,20 +1676,25 @@
       const indicatorsById = {};
       const tiersById = {};
       const hypById = {};
+      const rulesById = {};
       for (const h of catalog.taxonomy.hypotheses) hypById[h.id] = h;
       for (const t of catalog.taxonomy.tiers) tiersById[t.id] = t;
+      for (const r of catalog.probes_config.dynamic_followup_rules || []) rulesById[r.rule_id] = r;
       for (const ind of catalog.taxonomy.indicators) {
         indicatorsById[ind.id] = Object.assign({}, ind, {
           _posRe: (ind.positive_patterns || []).map((p) => new RegExp(p, "gi")),
           _negRe: (ind.negation_patterns || []).map((p) => new RegExp(p, "gi"))
         });
       }
+      const orderedTiers = Object.values(tiersById).sort((a, b) => (a.priority || 99) - (b.priority || 99));
       return {
         taxonomy: catalog.taxonomy,
         probes_config: catalog.probes_config,
         indicatorsById,
         tiersById,
-        hypById
+        orderedTiers,
+        hypById,
+        rulesById
       };
     }
 
@@ -1693,10 +1712,15 @@
     }
 
     function hasUnnegatedPositiveMatch(text, posReList, negSpans) {
-      const posSpans = findAllSpans(text, posReList);
-      for (const [ms, me] of posSpans) {
-        const enclosed = negSpans.some(([ns, ne]) => ns <= ms && me <= ne);
-        if (!enclosed) return true;
+      for (const re of posReList) {
+        re.lastIndex = 0;
+        let m;
+        while ((m = re.exec(text)) !== null) {
+          const ms = m.index;
+          const me = ms + m[0].length;
+          if (!negSpans.some(([ns, ne]) => ns <= ms && me <= ne)) return true;
+          if (m[0].length === 0) re.lastIndex += 1;
+        }
       }
       return false;
     }
@@ -1714,6 +1738,8 @@
 
     function extractIndicators(sanitizedText, compiled, structuredObservations, existingIndicators, previousCanaryDomain, sensitiveTerms) {
       const structMap = {};
+      let obsRedactions = 0;
+      const obsRedactedCategories = {};
       if (Array.isArray(structuredObservations)) {
         for (const item of structuredObservations) {
           if (!item || !compiled.indicatorsById[item.id]) continue;
@@ -1724,7 +1750,15 @@
           if (st !== "unknown" && (rawConf <= 0 || rawConf > 1)) continue;
           const conf = st === "unknown" ? 0.0 : roundTo(rawConf, 4);
           const rawEv = String(item.evidence || "").trim();
-          const cleanEv = rawEv ? sanitizeText(rawEv, sensitiveTerms).sanitized_text : "";
+          let cleanEv = "";
+          if (rawEv) {
+            const evSan = sanitizeText(rawEv, sensitiveTerms);
+            cleanEv = evSan.sanitized_text;
+            obsRedactions += evSan.redaction_count;
+            for (const [k, v] of Object.entries(evSan.redacted_categories)) {
+              obsRedactedCategories[k] = (obsRedactedCategories[k] || 0) + v;
+            }
+          }
           structMap[item.id] = {
             id: item.id,
             status: st,
@@ -1767,24 +1801,24 @@
 
         if (regexStatus === null && structItem === null) continue;
 
-        let finalStatus, finalConf, finalEvidence, source;
+        let finalStatus, finalConf, evidenceExcerpt, source;
         if (structItem !== null && structItem.status !== "unknown") {
           finalStatus = structItem.status;
           finalConf = structItem.confidence;
-          finalEvidence = structItem.evidence || excerpt;
-          if (regexStatus !== null && regexStatus === finalStatus) {
+          evidenceExcerpt = structItem.evidence ? makeSafeExcerpt(structItem.evidence) : excerpt;
+          if (regexStatus === null) {
+            source = "structured";
+          } else if (regexStatus === finalStatus) {
             source = "hybrid";
             finalConf = Math.max(finalConf, regexConf);
-          } else if (regexStatus !== null && regexStatus !== finalStatus) {
-            source = "structured";
-            conflictFlagged = true;
           } else {
             source = "structured";
+            conflictFlagged = true;
           }
         } else if (regexStatus !== null) {
           finalStatus = regexStatus;
           finalConf = regexConf;
-          finalEvidence = excerpt;
+          evidenceExcerpt = excerpt;
           source = "regex";
         } else {
           continue;
@@ -1792,15 +1826,15 @@
 
         const prior = merged[ind.id];
         if (prior && (prior.status === "present" || prior.status === "absent")) {
+          const priorConf = Number(prior.confidence || 0);
           if (prior.status !== finalStatus) {
             conflictFlagged = true;
-            const priorConf = Number(prior.confidence || 0);
             if (finalConf < priorConf && source === "regex") {
               finalStatus = prior.status;
               finalConf = priorConf;
             }
           } else {
-            finalConf = Math.max(Number(prior.confidence || 0), finalConf);
+            finalConf = Math.max(priorConf, finalConf);
             if (prior.source !== source) source = "hybrid";
           }
         }
@@ -1811,7 +1845,7 @@
           status: finalStatus,
           confidence: roundTo(finalConf, 4),
           source: source,
-          evidence_excerpt: makeSafeExcerpt(finalEvidence),
+          evidence_excerpt: evidenceExcerpt,
           conflict_flagged: conflictFlagged
         };
         merged[ind.id] = record;
@@ -1854,15 +1888,14 @@
         touched_tiers: Array.from(touchedTiers).sort(),
         triggered_rules: triggeredRules,
         followup_probe_ids: followupProbes,
-        inferred_canary_domain: canaryDomain
+        inferred_canary_domain: canaryDomain,
+        observation_redactions: obsRedactions,
+        observation_redacted_categories: obsRedactedCategories
       };
     }
 
     function effectiveLikelihood(rawProbPresent, status, confidence) {
-      let base;
-      if (status === "present") base = rawProbPresent;
-      else if (status === "absent") base = 1.0 - rawProbPresent;
-      else return 0.5;
+      const base = status === "present" ? rawProbPresent : 1.0 - rawProbPresent;
       const blended = confidence * base + (1.0 - confidence) * 0.5;
       return Math.min(Math.max(blended, EPSILON), 1.0 - EPSILON);
     }
@@ -1891,6 +1924,9 @@
       }
 
       const assessedByTier = {};
+      const tierActW = {};
+      const tierPresent = {};
+      const tierAbsent = {};
       let presentCount = 0;
       let absentCount = 0;
 
@@ -1903,8 +1939,16 @@
         const conf = typeof rawConf === "number" ? rawConf : Number(rawConf);
         if (typeof rawConf === "boolean" || !Number.isFinite(conf) || conf <= 0 || conf > 1) continue;
 
-        if (st === "present") presentCount += 1;
-        else absentCount += 1;
+        if (st === "present") {
+          presentCount += 1;
+          tierActW[ind.tier] = (tierActW[ind.tier] || 0) + ind.severity_weight * conf;
+          if (!tierPresent[ind.tier]) tierPresent[ind.tier] = [];
+          tierPresent[ind.tier].push(ind.id);
+        } else {
+          absentCount += 1;
+          if (!tierAbsent[ind.tier]) tierAbsent[ind.tier] = [];
+          tierAbsent[ind.tier].push(ind.id);
+        }
 
         const effLikes = {};
         for (const h of HYPOTHESIS_IDS) {
@@ -1960,23 +2004,12 @@
       for (const tid of Object.keys(assessedByTier)) explicitlyCovered.add(tid);
 
       const tierMaxW = {};
-      const tierActW = {};
-      const tierPresent = {};
-      const tierAbsent = {};
       for (const ind of Object.values(compiled.indicatorsById)) {
         tierMaxW[ind.tier] = (tierMaxW[ind.tier] || 0) + ind.severity_weight;
-        const st = indicatorStates ? indicatorStates[ind.id] : null;
-        if (st && st.status === "present") {
-          tierActW[ind.tier] = (tierActW[ind.tier] || 0) + ind.severity_weight * Number(st.confidence || 0);
-          if (!tierPresent[ind.tier]) tierPresent[ind.tier] = [];
-          tierPresent[ind.tier].push(ind.id);
-        } else if (st && st.status === "absent") {
-          if (!tierAbsent[ind.tier]) tierAbsent[ind.tier] = [];
-          tierAbsent[ind.tier].push(ind.id);
-        }
       }
 
-      const orderedTiers = Object.values(compiled.tiersById).sort((a, b) => (a.priority || 99) - (b.priority || 99));
+      const orderedTiers = compiled.orderedTiers
+        || Object.values(compiled.tiersById).sort((a, b) => (a.priority || 99) - (b.priority || 99));
       let coreTotal = 0;
       let coreCovered = 0;
       const blindSpots = [];
@@ -2062,6 +2095,13 @@
       const asked = new Set(session.asked_probe_ids || []);
       const covered = new Set(session.covered_tiers || []);
       const probesMap = compiled.probes_config.probes;
+      const makeProbe = (pid, tier, reason, meta) => ({
+        probe_id: pid,
+        tier: tier,
+        reason: reason,
+        priority: meta.priority || 0,
+        question: meta.question
+      });
 
       const askedPerTier = {};
       for (const pid of asked) {
@@ -2069,7 +2109,8 @@
         if (meta) askedPerTier[meta.tier] = (askedPerTier[meta.tier] || 0) + 1;
       }
 
-      const orderedTiers = Object.values(compiled.tiersById).sort((a, b) => (a.priority || 99) - (b.priority || 99));
+      const orderedTiers = compiled.orderedTiers
+        || Object.values(compiled.tiersById).sort((a, b) => (a.priority || 99) - (b.priority || 99));
       const uncoveredCore = orderedTiers.filter((t) => t.core_ci_tier && !covered.has(t.id));
       const uncoveredAll = orderedTiers.filter((t) => !covered.has(t.id));
 
@@ -2087,39 +2128,20 @@
       for (const pid of pending) {
         const meta = probesMap[pid];
         if (uncoveredCore.length > 0 && (askedPerTier[meta.tier] || 0) >= 2) continue;
-        return {
-          probe_id: pid,
-          tier: meta.tier,
-          reason: "triggered_indicator_followup",
-          priority: meta.priority || 0,
-          question: meta.question
-        };
+        return makeProbe(pid, meta.tier, "triggered_indicator_followup", meta);
       }
 
       for (const tObj of uncoveredAll) {
         const baseId = tObj.baseline_probe_id;
         if (!asked.has(baseId) && probesMap[baseId]) {
-          const meta = probesMap[baseId];
-          return {
-            probe_id: baseId,
-            tier: tObj.id,
-            reason: "uncovered_tier_baseline",
-            priority: meta.priority || 0,
-            question: meta.question
-          };
+          return makeProbe(baseId, tObj.id, "uncovered_tier_baseline", probesMap[baseId]);
         }
       }
 
       if (pending.length > 0) {
         const pid = pending[0];
         const meta = probesMap[pid];
-        return {
-          probe_id: pid,
-          tier: meta.tier,
-          reason: "secondary_followup",
-          priority: meta.priority || 0,
-          question: meta.question
-        };
+        return makeProbe(pid, meta.tier, "secondary_followup", meta);
       }
 
       return null;
@@ -2127,7 +2149,7 @@
 
     function createBrowserSession(riskProfile, sensitiveTerms, compiled) {
       const profile = riskProfile || "standard";
-      const now = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+      const now = utcNowIso();
       const randHex = Array.from({ length: 12 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
       const inception = compiled.probes_config.inception_prompt;
       return {
@@ -2154,30 +2176,20 @@
     function processBrowserTurn(session, narrative, structuredObservations, compiled) {
       const sensitiveTerms = session.sensitive_terms || [];
       const san = sanitizeText(narrative, sensitiveTerms);
-      let totalRedactions = san.redaction_count;
-      const mergedCategories = Object.assign({}, san.redacted_categories);
-      let sanitizedObs = structuredObservations;
-      if (Array.isArray(structuredObservations)) {
-        sanitizedObs = structuredObservations.map((entry) => {
-          if (entry && typeof entry === "object" && typeof entry.evidence === "string" && entry.evidence) {
-            const evSan = sanitizeText(entry.evidence, sensitiveTerms);
-            totalRedactions += evSan.redaction_count;
-            for (const [k, v] of Object.entries(evSan.redacted_categories)) {
-              mergedCategories[k] = (mergedCategories[k] || 0) + v;
-            }
-            return Object.assign({}, entry, { evidence: evSan.sanitized_text });
-          }
-          return entry;
-        });
-      }
       const extraction = extractIndicators(
         san.sanitized_text,
         compiled,
-        sanitizedObs,
+        structuredObservations,
         session.indicators,
         session.inferred_canary_domain,
         sensitiveTerms
       );
+
+      const totalRedactions = san.redaction_count + extraction.observation_redactions;
+      const mergedCategories = Object.assign({}, san.redacted_categories);
+      for (const [k, v] of Object.entries(extraction.observation_redacted_categories)) {
+        mergedCategories[k] = (mergedCategories[k] || 0) + v;
+      }
 
       const covered = new Set(session.covered_tiers || []);
       for (const tid of extraction.touched_tiers) covered.add(tid);
@@ -2196,12 +2208,8 @@
         if (!rulesTriggered.includes(r.rule_id)) rulesTriggered.push(r.rule_id);
       }
 
-      const prevDomain = session.inferred_canary_domain || "general_operations";
-      const finalDomain = extraction.inferred_canary_domain !== "general_operations"
-        ? extraction.inferred_canary_domain
-        : prevDomain;
-
-      const now = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+      const now = utcNowIso();
+      const safeExcerpt = makeSafeExcerpt(san.sanitized_text);
       const nextSession = Object.assign({}, session, {
         turn_count: (session.turn_count || 0) + 1,
         redaction_count: (session.redaction_count || 0) + totalRedactions,
@@ -2210,11 +2218,11 @@
         indicators: extraction.merged_indicators,
         pending_followup_probes: pending,
         dynamic_rules_triggered: rulesTriggered,
-        inferred_canary_domain: finalDomain,
+        inferred_canary_domain: extraction.inferred_canary_domain,
         turn_history: (session.turn_history || []).concat([{
           turn: (session.turn_count || 0) + 1,
           timestamp: now,
-          sanitized_excerpt: makeSafeExcerpt(san.sanitized_text),
+          sanitized_excerpt: safeExcerpt,
           matched_indicator_ids: extraction.turn_matches.map((m) => m.id),
           redactions_in_turn: totalRedactions
         }])
@@ -2242,7 +2250,7 @@
         session: nextSession,
         turn_analysis: {
           turn: nextSession.turn_count,
-          sanitized_excerpt: makeSafeExcerpt(san.sanitized_text),
+          sanitized_excerpt: safeExcerpt,
           redactions_applied: totalRedactions,
           redacted_categories: mergedCategories,
           matched_indicators: extraction.turn_matches,
@@ -2275,7 +2283,7 @@
       return {
         schema_version: "1.0.0",
         session_id: session.session_id,
-        generated_at: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+        generated_at: utcNowIso(),
         risk_profile: session.risk_profile || "standard",
         classification: {
           id: classId,
@@ -2371,6 +2379,7 @@
       whatIfEnabled: false,
       whatIfProfile: "standard",
       whatIfIndicators: null,
+      whatIfCache: null,
       show3DAssessedFocus: true,
       show3DRuleBridges: true,
       // Volatile RAM In-Browser Interview State (never written to localStorage)
@@ -2393,7 +2402,7 @@
       return BUNDLE.system_theme === "dark" ? "dark" : "light";
     }
 
-    function applyTheme(mode, persist) {
+    function applyTheme(mode, persist, skipRender) {
       const valid = mode === "light" || mode === "dark" || mode === "system" ? mode : "system";
       state.themeMode = valid;
       state.resolvedTheme = valid === "system" ? detectMediaTheme() : valid;
@@ -2413,15 +2422,15 @@
         btn.setAttribute("aria-pressed", isActive ? "true" : "false");
       }
 
-      renderDynamicGraphics();
+      if (!skipRender) renderDynamicGraphics();
     }
 
-    function initTheme() {
+    function initTheme(skipInitialRender) {
       let saved = null;
       try {
         saved = window.localStorage.getItem(THEME_STORAGE_KEY);
       } catch (_) {}
-      applyTheme(saved || "system", false);
+      applyTheme(saved || "system", false, skipInitialRender);
 
       if (window.matchMedia) {
         const mq = window.matchMedia("(prefers-color-scheme: dark)");
@@ -2442,15 +2451,53 @@
       const dark = state.resolvedTheme === "dark";
       return {
         dark,
-        canvas: dark ? "#0D0E11" : "#FAFAF9",
         surface: dark ? "#16171D" : "#FFFFFF",
-        subtle: dark ? "#1D1F27" : "#F4F3F0",
         border: dark ? "#292A30" : "#E7E5E4",
         borderStrong: dark ? "#3B3D47" : "#D6D3D1",
         textPrimary: dark ? "#ECE8E2" : "#1C1917",
-        textSecondary: dark ? "#9A9895" : "#787774",
-        textMuted: dark ? "#6C6B69" : "#A1A09C"
+        textSecondary: dark ? "#9A9895" : "#787774"
       };
+    }
+
+    function resolveTierTone(tb) {
+      if (!tb.covered) return "amber";
+      const riskIdx = Number(tb.risk_index) || 0;
+      if (riskIdx >= 65) return tb.tier_id === "tier_6_financial" ? "amber" : "rose";
+      if (riskIdx >= 20) return "amber";
+      return (tb.disconfirming_indicators || []).length > 0 ? "emerald" : "teal";
+    }
+
+    function invalidateWhatIfCache() {
+      state.whatIfCache = null;
+    }
+
+    function makePriorTrajectoryEntry(profile, priors, timestamp, probeAsked, excerpt) {
+      return {
+        turn: 0,
+        label: "Prior",
+        timestamp: timestamp ?? null,
+        sanitized_excerpt: excerpt || `Baseline prior profile (${profile}) before narrative evidence.`,
+        posteriors: priors,
+        composite_risk_score: roundTo((1.0 - priors.tier_1_benign) * 35.0, 1),
+        matched_indicators: [],
+        triggered_dynamic_rules: [],
+        redactions_applied: 0,
+        redacted_categories: {},
+        probe_asked: probeAsked ?? null,
+        next_probe: null
+      };
+    }
+
+    function upsertDataset(ds, moveToFront) {
+      if (moveToFront) {
+        state.datasets = [ds].concat(state.datasets.filter((d) => d.id !== ds.id));
+      } else {
+        const idx = state.datasets.findIndex((d) => d.id === ds.id);
+        if (idx >= 0) state.datasets[idx] = ds;
+        else state.datasets.unshift(ds);
+      }
+      state.activeDatasetId = ds.id;
+      invalidateWhatIfCache();
     }
 
     function hexToRgb(hex) {
@@ -2481,6 +2528,7 @@
     function getActiveDataset() {
       const base = getBaseDataset();
       if (!state.whatIfEnabled || !state.whatIfIndicators) return base;
+      if (state.whatIfCache) return state.whatIfCache;
 
       const indStates = state.whatIfIndicators;
       const covered = new Set(base.covered_tiers || []);
@@ -2518,7 +2566,7 @@
         });
       }
 
-      return Object.assign({}, base, {
+      state.whatIfCache = Object.assign({}, base, {
         risk_profile: state.whatIfProfile,
         priors: priors,
         report: report,
@@ -2528,6 +2576,7 @@
         dynamic_rules_triggered: rulesTriggered,
         covered_tiers: Array.from(covered)
       });
+      return state.whatIfCache;
     }
 
     function showNotice(text, tone) {
@@ -2604,7 +2653,7 @@
         0, 0, (2 * far * near) / (near - far), 0
       ];
 
-      // Multiply m = proj * view
+      // Multiply mvp = proj * view
       const mvp = new Float32Array(16);
       for (let col = 0; col < 4; col++) {
         for (let row = 0; row < 4; row++) {
@@ -2617,13 +2666,11 @@
       function projectPoint(p) {
         const x = mvp[0] * p[0] + mvp[4] * p[1] + mvp[8] * p[2] + mvp[12];
         const y = mvp[1] * p[0] + mvp[5] * p[1] + mvp[9] * p[2] + mvp[13];
-        const z = mvp[2] * p[0] + mvp[6] * p[1] + mvp[10] * p[2] + mvp[14];
         const w = mvp[3] * p[0] + mvp[7] * p[1] + mvp[11] * p[2] + mvp[15];
         if (w <= 0.05) return null;
         return {
           sx: (x / w * 0.5 + 0.5) * width,
           sy: (0.5 - y / w * 0.5) * height,
-          ndcZ: z / w,
           w: w
         };
       }
@@ -2955,21 +3002,8 @@
           width: isSelTier ? 1.4 : 0.9
         });
 
-        let riskRgb = cTeal;
-        let riskHex = SEMANTIC.teal;
-        if (!tb.covered) {
-          riskRgb = cAmber;
-          riskHex = SEMANTIC.amber;
-        } else if (tb.risk_index >= 65) {
-          riskRgb = tb.tier_id === "tier_6_financial" ? cAmber : cRose;
-          riskHex = tb.tier_id === "tier_6_financial" ? SEMANTIC.amber : SEMANTIC.rose;
-        } else if (tb.risk_index >= 20) {
-          riskRgb = cAmber;
-          riskHex = SEMANTIC.amber;
-        } else if (tb.disconfirming_indicators.length > 0) {
-          riskRgb = cEmerald;
-          riskHex = SEMANTIC.emerald;
-        }
+        const toneRgbMap = { teal: cTeal, amber: cAmber, rose: cRose, emerald: cEmerald };
+        const riskRgb = toneRgbMap[resolveTierTone(tb)] || cTeal;
 
         if (tb.covered) {
           const totalSegs = 20;
@@ -3002,8 +3036,7 @@
       });
 
       // 5. 32 Multi-Part Indicator Assemblies + Weighted Attribution Conduits
-      const driversById = {};
-      for (const drv of dataset.all_drivers || []) driversById[drv.id] = drv;
+      const driversById = indexById(dataset.all_drivers);
 
       const byTierInds = {};
       for (const ind of COMPILED.taxonomy.indicators) {
@@ -3021,7 +3054,6 @@
           const stRec = dataset.indicator_states ? dataset.indicator_states[ind.id] : null;
           const drv = driversById[ind.id] || null;
           const status = stRec ? stRec.status : "unassessed";
-          const isAssessed = status === "present" || status === "absent";
 
           const spreadAng = baseAng + ((idx - (inds.length - 1) / 2) * 0.44);
           const localR = 0.72 + (idx % 2) * 0.14;
@@ -3187,7 +3219,17 @@
         }
       }
 
-      return { opaqueTris, transTris, lines, pickNodes, labels };
+      const allTris = opaqueTris.concat(transTris);
+      return {
+        opaqueTris,
+        transTris,
+        allTris,
+        opaqueVertCount: opaqueTris.length * 3,
+        transVertCount: transTris.length * 3,
+        lines,
+        pickNodes,
+        labels
+      };
     }
 
     // WebGL + Software Projection Dual Controller
@@ -3196,10 +3238,25 @@
     const stageWrap = document.getElementById("stage-3d-wrap");
     const forceSoftware = new URLSearchParams(window.location.search).get("renderer") === "software";
 
+    const SOFT_L1 = v3Norm([0.55, 0.92, 0.48]);
+    const SOFT_L2 = v3Norm([-0.65, 0.35, -0.55]);
+
     let gl = null;
     let glProg = null;
     let glBuf = null;
+    let glLocs = null;
     let rendererMode = "Software 3D";
+    let pending3DFrame = 0;
+    let lastTooltipNodeKey = null;
+
+    function fallbackToSoftware3D() {
+      gl = null;
+      glProg = null;
+      glBuf = null;
+      glLocs = null;
+      rendererMode = "Software 3D";
+      glCanvas.style.visibility = "hidden";
+    }
 
     function initWebGL() {
       if (forceSoftware) return false;
@@ -3257,10 +3314,7 @@
       const vs = compileShader(gl.VERTEX_SHADER, vsSrc);
       const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc);
       if (!vs || !fs) {
-        gl = null;
-        glProg = null;
-        rendererMode = "Software 3D";
-        glCanvas.style.visibility = "hidden";
+        fallbackToSoftware3D();
         return false;
       }
 
@@ -3269,14 +3323,20 @@
       gl.attachShader(glProg, fs);
       gl.linkProgram(glProg);
       if (!gl.getProgramParameter(glProg, gl.LINK_STATUS)) {
-        gl = null;
-        glProg = null;
-        rendererMode = "Software 3D";
-        glCanvas.style.visibility = "hidden";
+        fallbackToSoftware3D();
         return false;
       }
 
       glBuf = gl.createBuffer();
+      glLocs = {
+        uMvp: gl.getUniformLocation(glProg, "uMvp"),
+        uEye: gl.getUniformLocation(glProg, "uEye"),
+        uLightTheme: gl.getUniformLocation(glProg, "uLightTheme"),
+        aPos: gl.getAttribLocation(glProg, "aPos"),
+        aNorm: gl.getAttribLocation(glProg, "aNorm"),
+        aCol: gl.getAttribLocation(glProg, "aCol"),
+        aSpec: gl.getAttribLocation(glProg, "aSpec")
+      };
       rendererMode = "WebGL";
       glCanvas.style.visibility = "visible";
       return true;
@@ -3284,10 +3344,7 @@
 
     glCanvas.addEventListener("webglcontextlost", (e) => {
       e.preventDefault();
-      gl = null;
-      glProg = null;
-      rendererMode = "Software 3D";
-      glCanvas.style.visibility = "hidden";
+      fallbackToSoftware3D();
       const lbl = document.getElementById("renderer-mode-label");
       if (lbl) lbl.textContent = rendererMode;
       draw3DFrame();
@@ -3306,42 +3363,77 @@
       const arr = new Float32Array(tris.length * 3 * 11);
       let o = 0;
       for (const t of tris) {
-        const verts = [t.a, t.b, t.c];
-        for (const v of verts) {
-          arr[o++] = v[0]; arr[o++] = v[1]; arr[o++] = v[2];
-          arr[o++] = t.n[0]; arr[o++] = t.n[1]; arr[o++] = t.n[2];
-          arr[o++] = t.color[0]; arr[o++] = t.color[1]; arr[o++] = t.color[2]; arr[o++] = t.alpha;
-          arr[o++] = t.spec;
-        }
+        const nx = t.n[0], ny = t.n[1], nz = t.n[2];
+        const cr = t.color[0], cg = t.color[1], cb = t.color[2], ca = t.alpha, sp = t.spec;
+        arr[o++] = t.a[0]; arr[o++] = t.a[1]; arr[o++] = t.a[2];
+        arr[o++] = nx; arr[o++] = ny; arr[o++] = nz;
+        arr[o++] = cr; arr[o++] = cg; arr[o++] = cb; arr[o++] = ca; arr[o++] = sp;
+        arr[o++] = t.b[0]; arr[o++] = t.b[1]; arr[o++] = t.b[2];
+        arr[o++] = nx; arr[o++] = ny; arr[o++] = nz;
+        arr[o++] = cr; arr[o++] = cg; arr[o++] = cb; arr[o++] = ca; arr[o++] = sp;
+        arr[o++] = t.c[0]; arr[o++] = t.c[1]; arr[o++] = t.c[2];
+        arr[o++] = nx; arr[o++] = ny; arr[o++] = nz;
+        arr[o++] = cr; arr[o++] = cg; arr[o++] = cb; arr[o++] = ca; arr[o++] = sp;
       }
       return arr;
     }
 
     function shadeFaceSoftware(tri, eye, isLight) {
-      const center = [
-        (tri.a[0] + tri.b[0] + tri.c[0]) / 3,
-        (tri.a[1] + tri.b[1] + tri.c[1]) / 3,
-        (tri.a[2] + tri.b[2] + tri.c[2]) / 3
-      ];
+      const cx = (tri.a[0] + tri.b[0] + tri.c[0]) / 3;
+      const cy = (tri.a[1] + tri.b[1] + tri.c[1]) / 3;
+      const cz = (tri.a[2] + tri.b[2] + tri.c[2]) / 3;
       const N = tri.n;
-      const L1 = v3Norm([0.55, 0.92, 0.48]);
-      const L2 = v3Norm([-0.65, 0.35, -0.55]);
-      const V = v3Norm(v3Sub(eye, center));
-      const H = v3Norm(v3Add(L1, V));
-      const diff1 = Math.max(v3Dot(N, L1), 0);
-      const diff2 = Math.max(v3Dot(N, L2), 0);
+      const vx = eye[0] - cx, vy = eye[1] - cy, vz = eye[2] - cz;
+      const vLen = Math.hypot(vx, vy, vz) || 1;
+      const vnx = vx / vLen, vny = vy / vLen, vnz = vz / vLen;
+      const hx = SOFT_L1[0] + vnx, hy = SOFT_L1[1] + vny, hz = SOFT_L1[2] + vnz;
+      const hLen = Math.hypot(hx, hy, hz) || 1;
+      const diff1 = Math.max(N[0] * SOFT_L1[0] + N[1] * SOFT_L1[1] + N[2] * SOFT_L1[2], 0);
+      const diff2 = Math.max(N[0] * SOFT_L2[0] + N[1] * SOFT_L2[1] + N[2] * SOFT_L2[2], 0);
+      const ndh = Math.max((N[0] * hx + N[1] * hy + N[2] * hz) / hLen, 0);
       const lt = isLight ? 1 : 0;
       const hemi = (0.36 + 0.18 * N[1]) * (1 - lt) + (0.48 + 0.14 * N[1]) * lt;
       const d1w = 0.48 * (1 - lt) + 0.36 * lt;
       const d2w = 0.22 * (1 - lt) + 0.16 * lt;
       const specW = 0.44 * (1 - lt) + 0.28 * lt;
-      const spec = Math.pow(Math.max(v3Dot(N, H), 0), 26) * tri.spec * specW;
+      const spec = Math.pow(ndh, 26) * tri.spec * specW;
       const factor = hemi + diff1 * d1w + diff2 * d2w;
       return rgbToCss([
         Math.min(1, tri.color[0] * factor + spec),
         Math.min(1, tri.color[1] * factor + spec),
         Math.min(1, tri.color[2] * factor + spec)
       ], tri.alpha);
+    }
+
+    function getLabelPriority(lbl) {
+      if (lbl.kind === "indicator" && lbl.bold) return 4;
+      if (lbl.kind === "hypothesis") return 3;
+      if (lbl.kind === "tier" || lbl.kind === "turn-final") return 2;
+      if (lbl.kind === "indicator") return 1;
+      return 0;
+    }
+
+    function prepareSceneStaticResources(scene) {
+      if (gl && glBuf) {
+        const packed = packTrisToFloat32(scene.allTris);
+        gl.bindBuffer(gl.ARRAY_BUFFER, glBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, packed, gl.STATIC_DRAW);
+      }
+      const ctx = overlayCanvas.getContext("2d");
+      for (const lbl of scene.labels) {
+        lbl._font = (lbl.bold ? "600 " : "500 ") + (lbl.kind === "hypothesis" ? "10.5px" : "9.5px") + " 'IBM Plex Mono', monospace";
+        ctx.font = lbl._font;
+        lbl._w = ctx.measureText(lbl.text).width + 10;
+        lbl._prio = getLabelPriority(lbl);
+      }
+    }
+
+    function schedule3DFrame() {
+      if (pending3DFrame) return;
+      pending3DFrame = requestAnimationFrame(() => {
+        pending3DFrame = 0;
+        draw3DFrame();
+      });
     }
 
     function draw3DFrame() {
@@ -3365,7 +3457,7 @@
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, cssW, cssH);
 
-      if (gl && glProg) {
+      if (gl && glProg && glLocs) {
         gl.viewport(0, 0, glCanvas.width, glCanvas.height);
         gl.clearColor(0, 0, 0, 0);
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -3374,45 +3466,35 @@
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
         gl.useProgram(glProg);
 
-        const uMvp = gl.getUniformLocation(glProg, "uMvp");
-        const uEye = gl.getUniformLocation(glProg, "uEye");
-        const uLightTheme = gl.getUniformLocation(glProg, "uLightTheme");
-        gl.uniformMatrix4fv(uMvp, false, mvp);
-        gl.uniform3fv(uEye, new Float32Array(eye));
-        gl.uniform1f(uLightTheme, isLight ? 1.0 : 0.0);
+        gl.uniformMatrix4fv(glLocs.uMvp, false, mvp);
+        gl.uniform3f(glLocs.uEye, eye[0], eye[1], eye[2]);
+        gl.uniform1f(glLocs.uLightTheme, isLight ? 1.0 : 0.0);
 
         const stride = 11 * 4;
-        const aPos = gl.getAttribLocation(glProg, "aPos");
-        const aNorm = gl.getAttribLocation(glProg, "aNorm");
-        const aCol = gl.getAttribLocation(glProg, "aCol");
-        const aSpec = gl.getAttribLocation(glProg, "aSpec");
+        gl.bindBuffer(gl.ARRAY_BUFFER, glBuf);
+        gl.enableVertexAttribArray(glLocs.aPos);
+        gl.vertexAttribPointer(glLocs.aPos, 3, gl.FLOAT, false, stride, 0);
+        gl.enableVertexAttribArray(glLocs.aNorm);
+        gl.vertexAttribPointer(glLocs.aNorm, 3, gl.FLOAT, false, stride, 12);
+        gl.enableVertexAttribArray(glLocs.aCol);
+        gl.vertexAttribPointer(glLocs.aCol, 4, gl.FLOAT, false, stride, 24);
+        gl.enableVertexAttribArray(glLocs.aSpec);
+        gl.vertexAttribPointer(glLocs.aSpec, 1, gl.FLOAT, false, stride, 40);
 
-        const drawBatch = (tris, depthMask) => {
-          if (!tris.length) return;
-          gl.depthMask(depthMask);
-          const data = packTrisToFloat32(tris);
-          gl.bindBuffer(gl.ARRAY_BUFFER, glBuf);
-          gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
-          gl.enableVertexAttribArray(aPos);
-          gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, stride, 0);
-          gl.enableVertexAttribArray(aNorm);
-          gl.vertexAttribPointer(aNorm, 3, gl.FLOAT, false, stride, 12);
-          gl.enableVertexAttribArray(aCol);
-          gl.vertexAttribPointer(aCol, 4, gl.FLOAT, false, stride, 24);
-          gl.enableVertexAttribArray(aSpec);
-          gl.vertexAttribPointer(aSpec, 1, gl.FLOAT, false, stride, 40);
-          gl.drawArrays(gl.TRIANGLES, 0, tris.length * 3);
-        };
-
-        drawBatch(cachedScene.opaqueTris, true);
-        drawBatch(cachedScene.transTris, false);
+        if (cachedScene.opaqueVertCount > 0) {
+          gl.depthMask(true);
+          gl.drawArrays(gl.TRIANGLES, 0, cachedScene.opaqueVertCount);
+        }
+        if (cachedScene.transVertCount > 0) {
+          gl.depthMask(false);
+          gl.drawArrays(gl.TRIANGLES, cachedScene.opaqueVertCount, cachedScene.transVertCount);
+        }
         gl.depthMask(true);
       } else {
         // Full-Fidelity Software 3D Projection Fallback drawn onto overlayCanvas 2D ctx
         // (avoids calling getContext("2d") on a WebGL-bound glCanvas, which returns null).
-        const allTris = cachedScene.opaqueTris.concat(cachedScene.transTris);
         const projected = [];
-        for (const tri of allTris) {
+        for (const tri of cachedScene.allTris) {
           const pa = projectPoint(tri.a);
           const pb = projectPoint(tri.b);
           const pc = projectPoint(tri.c);
@@ -3434,9 +3516,10 @@
       }
 
       // Draw crisp anti-aliased 3D Bezier Conduits, Halos, & Rule Bridges on 2D Overlay
+      ctx.save();
+      let isDashed = false;
       for (const ln of cachedScene.lines) {
         if (!ln.pts || ln.pts.length < 2) continue;
-        ctx.save();
         ctx.beginPath();
         let started = false;
         for (const p of ln.pts) {
@@ -3448,17 +3531,21 @@
         ctx.strokeStyle = ln.color;
         ctx.globalAlpha = ln.alpha;
         ctx.lineWidth = ln.width || 1;
-        if (ln.dashed) ctx.setLineDash([4, 3]);
+        const wantDashed = Boolean(ln.dashed);
+        if (wantDashed !== isDashed) {
+          ctx.setLineDash(wantDashed ? [4, 3] : []);
+          isDashed = wantDashed;
+        }
         ctx.stroke();
-        ctx.restore();
       }
+      ctx.restore();
 
       // Project interactive pick nodes
       projectedPickCache = [];
       for (const node of cachedScene.pickNodes) {
         const sp = projectPoint(node.pos);
         if (!sp) continue;
-        projectedPickCache.push({ node, sx: sp.sx, sy: sp.sy, w: sp.w });
+        projectedPickCache.push({ node, sx: sp.sx, sy: sp.sy });
         const isSel = (node.kind === "indicator" && state.selectedIndicatorId === node.id)
           || (node.kind === "tier" && state.selectedTierId === node.id);
         const isHover = camera.hoverHit && camera.hoverHit.node.id === node.id;
@@ -3481,15 +3568,7 @@
       for (const lbl of cachedScene.labels) {
         const sp = projectPoint(lbl.pos);
         if (!sp) continue;
-        const font = (lbl.bold ? "600 " : "500 ") + (lbl.kind === "hypothesis" ? "10.5px" : "9.5px") + " 'IBM Plex Mono', monospace";
-        ctx.font = font;
-        const tw = ctx.measureText(lbl.text).width;
-        const prio = lbl.kind === "indicator" && lbl.bold ? 4
-          : lbl.kind === "hypothesis" ? 3
-            : (lbl.kind === "tier" || lbl.kind === "turn-final") ? 2
-              : lbl.kind === "indicator" ? 1
-                : 0;
-        labelItems.push({ lbl, sx: sp.sx, sy: sp.sy, font, w: tw + 10, h: 16, prio });
+        labelItems.push({ lbl, sx: sp.sx, sy: sp.sy, font: lbl._font, w: lbl._w, h: 16, prio: lbl._prio });
       }
       labelItems.sort((a, b) => b.prio - a.prio);
 
@@ -3508,87 +3587,94 @@
       };
 
       const offsets = [[0, 0], [0, -17], [0, 17], [0, -33], [0, 33], [-24, -17], [24, -17], [-24, 17], [24, 17]];
-      for (const it of labelItems) {
+      for (const labelItem of labelItems) {
         let chosenX = null;
         let chosenY = null;
         for (const [dx, dy] of offsets) {
-          const cx = Math.min(cssW - it.w / 2 - 8, Math.max(it.w / 2 + 8, it.sx + dx));
-          const cy = Math.min(yMax, Math.max(yMin, it.sy + dy));
-          if (!overlapsAny(cx, cy, it.w, it.h)) {
+          const cx = Math.min(cssW - labelItem.w / 2 - 8, Math.max(labelItem.w / 2 + 8, labelItem.sx + dx));
+          const cy = Math.min(yMax, Math.max(yMin, labelItem.sy + dy));
+          if (!overlapsAny(cx, cy, labelItem.w, labelItem.h)) {
             chosenX = cx;
             chosenY = cy;
             break;
           }
         }
         if (chosenX === null) {
-          if (it.prio < 2) continue;
-          chosenX = Math.min(cssW - it.w / 2 - 8, Math.max(it.w / 2 + 8, it.sx));
-          chosenY = Math.min(yMax, Math.max(yMin, it.sy));
+          if (labelItem.prio < 2) continue;
+          chosenX = Math.min(cssW - labelItem.w / 2 - 8, Math.max(labelItem.w / 2 + 8, labelItem.sx));
+          chosenY = Math.min(yMax, Math.max(yMin, labelItem.sy));
         }
 
         placed.push({
-          x0: chosenX - it.w / 2,
-          x1: chosenX + it.w / 2,
-          y0: chosenY - it.h / 2,
-          y1: chosenY + it.h / 2
+          x0: chosenX - labelItem.w / 2,
+          x1: chosenX + labelItem.w / 2,
+          y0: chosenY - labelItem.h / 2,
+          y1: chosenY + labelItem.h / 2
         });
 
-        ctx.font = it.font;
-        const bx = chosenX - it.w / 2;
-        const by = chosenY - it.h / 2;
+        ctx.font = labelItem.font;
+        const bx = chosenX - labelItem.w / 2;
+        const by = chosenY - labelItem.h / 2;
         ctx.fillStyle = pal.surface;
-        ctx.globalAlpha = it.lbl.kind === "hypothesis" || it.lbl.kind === "indicator" ? 0.92 : 0.80;
-        ctx.fillRect(bx, by, it.w, it.h);
+        ctx.globalAlpha = labelItem.lbl.kind === "hypothesis" || labelItem.lbl.kind === "indicator" ? 0.92 : 0.80;
+        ctx.fillRect(bx, by, labelItem.w, labelItem.h);
         ctx.globalAlpha = 1;
-        if (it.lbl.kind === "hypothesis" || (it.lbl.kind === "indicator" && it.lbl.bold)) {
+        if (labelItem.lbl.kind === "hypothesis" || (labelItem.lbl.kind === "indicator" && labelItem.lbl.bold)) {
           ctx.strokeStyle = pal.border;
           ctx.lineWidth = 1;
-          ctx.strokeRect(bx + 0.5, by + 0.5, it.w - 1, it.h - 1);
+          ctx.strokeRect(bx + 0.5, by + 0.5, labelItem.w - 1, labelItem.h - 1);
         }
-        ctx.fillStyle = it.lbl.color;
-        ctx.fillText(it.lbl.text, chosenX, chosenY + 0.5);
+        ctx.fillStyle = labelItem.lbl.color;
+        ctx.fillText(labelItem.lbl.text, chosenX, chosenY + 0.5);
       }
       ctx.restore();
     }
 
-    function rebuild3DScene() {
-      cachedScene = buildThreatScene(getActiveDataset());
+    function rebuild3DScene(ds) {
+      cachedScene = buildThreatScene(ds || getActiveDataset());
+      lastTooltipNodeKey = null;
+      prepareSceneStaticResources(cachedScene);
       draw3DFrame();
     }
 
-    function update3DTooltip(hit, mx, my) {
+    function update3DTooltip(hit, mx, my, stageRect) {
       const tip = document.getElementById("stage-3d-tooltip");
       if (!hit) {
+        lastTooltipNodeKey = null;
         tip.classList.remove("visible");
         return;
       }
       const n = hit.node;
-      let html = "";
-      if (n.kind === "indicator") {
-        const { ind, stRec, drv } = n.data;
-        const st = stRec && stRec.status ? String(stRec.status).toUpperCase() : "UNASSESSED";
-        html = `<div class="mono" style="font-weight:600;margin-bottom:3px">${escapeHtml(ind.id)} | ${escapeHtml(st)}</div>`
-          + `<div style="margin-bottom:4px">${escapeHtml(ind.name)}</div>`
-          + `<div class="mono" style="font-size:10px;color:var(--text-secondary)">${escapeHtml(ind.stage_mapping)} | Wt ${(Number(ind.severity_weight) || 0).toFixed(1)}</div>`;
-        if (drv) {
-          html += `<div class="mono" style="font-size:10.5px;margin-top:5px;border-top:1px solid var(--border-subtle);padding-top:4px">`
-            + `Conf ${(Number(drv.confidence) || 0).toFixed(2)} | Damp ${(Number(drv.damping_factor) || 0).toFixed(2)} | Spread ${(Number(drv.impact_spread) || 0).toFixed(2)}<br>`
-            + `dT1 ${fmtSigned(drv.log_likelihood_deltas.tier_1_benign)} | dT2 ${fmtSigned(drv.log_likelihood_deltas.tier_2_commercial_fraud)} | dT3 ${fmtSigned(drv.log_likelihood_deltas.tier_3_ci_honeypot)}`
+      const nodeKey = n.kind + ":" + n.id;
+      if (nodeKey !== lastTooltipNodeKey) {
+        lastTooltipNodeKey = nodeKey;
+        let html = "";
+        if (n.kind === "indicator") {
+          const { ind, stRec, drv } = n.data;
+          const st = stRec && stRec.status ? String(stRec.status).toUpperCase() : "UNASSESSED";
+          html = `<div class="mono" style="font-weight:600;margin-bottom:3px">${escapeHtml(ind.id)} | ${escapeHtml(st)}</div>`
+            + `<div style="margin-bottom:4px">${escapeHtml(ind.name)}</div>`
+            + `<div class="mono" style="font-size:10px;color:var(--text-secondary)">${escapeHtml(ind.stage_mapping)} | Wt ${(Number(ind.severity_weight) || 0).toFixed(1)}</div>`;
+          if (drv) {
+            html += `<div class="mono" style="font-size:10.5px;margin-top:5px;border-top:1px solid var(--border-subtle);padding-top:4px">`
+              + `Conf ${(Number(drv.confidence) || 0).toFixed(2)} | Damp ${(Number(drv.damping_factor) || 0).toFixed(2)} | Spread ${(Number(drv.impact_spread) || 0).toFixed(2)}<br>`
+              + `dT1 ${fmtSigned(drv.log_likelihood_deltas.tier_1_benign)} | dT2 ${fmtSigned(drv.log_likelihood_deltas.tier_2_commercial_fraud)} | dT3 ${fmtSigned(drv.log_likelihood_deltas.tier_3_ci_honeypot)}`
+              + `</div>`;
+          }
+        } else if (n.kind === "tier") {
+          const tb = n.data;
+          html = `<div class="mono" style="font-weight:600;margin-bottom:3px">${escapeHtml(tb.label)}</div>`
+            + `<div class="mono" style="font-size:10.5px;color:var(--text-secondary)">`
+            + `Status: ${tb.covered ? "Assessed" : "UNASSESSED BLIND SPOT"}<br>`
+            + `Risk Index: ${(Number(tb.risk_index) || 0).toFixed(1)} / 100.0<br>`
+            + `Active: ${escapeHtml((tb.active_indicators || []).join(", ") || "None")}<br>`
+            + `Absent: ${escapeHtml((tb.disconfirming_indicators || []).join(", ") || "None")}`
             + `</div>`;
         }
-      } else if (n.kind === "tier") {
-        const tb = n.data;
-        html = `<div class="mono" style="font-weight:600;margin-bottom:3px">${escapeHtml(tb.label)}</div>`
-          + `<div class="mono" style="font-size:10.5px;color:var(--text-secondary)">`
-          + `Status: ${tb.covered ? "Assessed" : "UNASSESSED BLIND SPOT"}<br>`
-          + `Risk Index: ${(Number(tb.risk_index) || 0).toFixed(1)} / 100.0<br>`
-          + `Active: ${escapeHtml((tb.active_indicators || []).join(", ") || "None")}<br>`
-          + `Absent: ${escapeHtml((tb.disconfirming_indicators || []).join(", ") || "None")}`
-          + `</div>`;
+        tip.innerHTML = html;
       }
-      tip.innerHTML = html;
       tip.classList.add("visible");
-      const rect = stageWrap.getBoundingClientRect();
+      const rect = stageRect || stageWrap.getBoundingClientRect();
       const left = Math.min(rect.width - 295, Math.max(8, mx + 14));
       const top = Math.min(rect.height - 120, Math.max(8, my - 16));
       tip.style.left = left + "px";
@@ -3606,10 +3692,6 @@
       });
 
       stageWrap.addEventListener("pointermove", (e) => {
-        const rect = stageWrap.getBoundingClientRect();
-        const mx = e.clientX - rect.left;
-        const my = e.clientY - rect.top;
-
         if (camera.dragging) {
           const dx = e.clientX - camera.lastX;
           const dy = e.clientY - camera.lastY;
@@ -3618,9 +3700,13 @@
           camera.pitch = Math.max(0.14, Math.min(1.42, camera.pitch + dy * 0.007));
           camera.lastX = e.clientX;
           camera.lastY = e.clientY;
-          draw3DFrame();
+          schedule3DFrame();
           return;
         }
+
+        const rect = stageWrap.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
 
         let best = null;
         let bestDist = Infinity;
@@ -3634,8 +3720,8 @@
         const prevId = camera.hoverHit ? camera.hoverHit.node.id : null;
         const nextId = best ? best.node.id : null;
         camera.hoverHit = best;
-        update3DTooltip(best, mx, my);
-        if (prevId !== nextId) draw3DFrame();
+        update3DTooltip(best, mx, my, rect);
+        if (prevId !== nextId) schedule3DFrame();
       });
 
       stageWrap.addEventListener("pointerup", (e) => {
@@ -3659,13 +3745,13 @@
         camera.dragging = false;
         camera.hoverHit = null;
         update3DTooltip(null, 0, 0);
-        draw3DFrame();
+        schedule3DFrame();
       });
 
       stageWrap.addEventListener("wheel", (e) => {
         e.preventDefault();
         camera.distance = Math.max(4.6, Math.min(14.5, camera.distance + e.deltaY * 0.006));
-        draw3DFrame();
+        schedule3DFrame();
       }, { passive: false });
 
       document.querySelectorAll("[data-cam]").forEach((btn) => {
@@ -3710,8 +3796,8 @@
     let trajHoverIdx = null;
     let trajPointCoords = [];
 
-    function drawTrajectoryChart() {
-      const ds = getActiveDataset();
+    function drawTrajectoryChart(activeDs) {
+      const ds = activeDs || getActiveDataset();
       const traj = ds.trajectory || [];
       const pal = getThemePalette();
       const rect = trajCanvas.getBoundingClientRect();
@@ -3755,7 +3841,7 @@
       const xAt = (i) => count === 1 ? pad.left + plotW * 0.5 : pad.left + (i / (count - 1)) * plotW;
       const yAt = (prob) => pad.top + plotH * (1 - Math.max(0, Math.min(1, prob)));
 
-      trajPointCoords = traj.map((t, i) => ({ idx: i, x: xAt(i), turn: t }));
+      trajPointCoords = traj.map((_, i) => ({ idx: i, x: xAt(i) }));
 
       // Active / hovered vertical guide
       const focusIdx = trajHoverIdx !== null ? trajHoverIdx : state.selectedTurnIndex;
@@ -3771,9 +3857,9 @@
       }
 
       const series = [
-        { key: "tier_1_benign", color: SEMANTIC.emerald, label: "T1" },
-        { key: "tier_2_commercial_fraud", color: SEMANTIC.amber, label: "T2" },
-        { key: "tier_3_ci_honeypot", color: SEMANTIC.rose, label: "T3" }
+        { key: "tier_1_benign", color: SEMANTIC.emerald },
+        { key: "tier_2_commercial_fraud", color: SEMANTIC.amber },
+        { key: "tier_3_ci_honeypot", color: SEMANTIC.rose }
       ];
 
       for (const s of series) {
@@ -3893,17 +3979,26 @@
       return `background:${rgbToCss(rgb, 0.88)};color:${fg}`;
     }
 
+    const SOURCE_LABEL_PREFIX = {
+      browser_interview: "[Live RAM] ",
+      live_session: "[Session] ",
+      imported_report: "[Imported] "
+    };
+    const CLASSIFICATION_TONE = {
+      tier_3_ci_honeypot: "tone-rose",
+      tier_2_commercial_fraud: "tone-amber",
+      tier_1_benign: "tone-emerald"
+    };
+    const HEATMAP_STATUS_BADGE = {
+      present: '<span class="state-tag rose">PRES</span>',
+      absent: '<span class="state-tag emerald">ABS</span>'
+    };
+
     function renderDatasetSelector() {
       const sel = document.getElementById("dataset-select");
       const currentVal = state.activeDatasetId;
       sel.innerHTML = state.datasets.map((d) => {
-        const prefix = d.source_type === "browser_interview"
-          ? "[Live RAM] "
-          : d.source_type === "live_session"
-            ? "[Session] "
-            : d.source_type === "imported_report"
-              ? "[Imported] "
-              : "";
+        const prefix = SOURCE_LABEL_PREFIX[d.source_type] || "";
         return `<option value="${escapeHtml(d.id)}">${escapeHtml(prefix + d.label)}</option>`;
       }).join("");
       sel.value = currentVal;
@@ -3926,11 +4021,7 @@
 
       const clsEl = document.getElementById("kpi-class-label");
       clsEl.textContent = cls.label;
-      clsEl.className = "kpi-value-display " + (
-        cls.id === "tier_3_ci_honeypot" ? "tone-rose"
-          : cls.id === "tier_2_commercial_fraud" ? "tone-amber"
-            : "tone-emerald"
-      );
+      clsEl.className = "kpi-value-display " + (CLASSIFICATION_TONE[cls.id] || "tone-emerald");
 
       document.getElementById("kpi-posture-summary").textContent = cls.posture_summary;
 
@@ -4002,13 +4093,7 @@
       container.innerHTML = (ds.report.tier_breakdown || []).map((tb) => {
         const isSel = state.selectedTierId === tb.tier_id;
         const riskIdx = Math.max(0, Math.min(100, Number(tb.risk_index) || 0));
-        const fillColor = !tb.covered
-          ? "transparent"
-          : riskIdx >= 65
-            ? (tb.tier_id === "tier_6_financial" ? "var(--c-amber)" : "var(--c-rose)")
-            : riskIdx >= 20
-              ? "var(--c-amber)"
-              : (tb.disconfirming_indicators || []).length > 0 ? "var(--c-emerald)" : "var(--c-teal)";
+        const fillColor = !tb.covered ? "transparent" : `var(--c-${resolveTierTone(tb)})`;
 
         const countText = !tb.covered
           ? '<span class="tone-amber">BLIND</span>'
@@ -4035,8 +4120,7 @@
 
     function renderHeatmap(ds) {
       const tbody = document.getElementById("heatmap-tbody");
-      const driversById = {};
-      for (const d of ds.all_drivers || []) driversById[d.id] = d;
+      const driversById = indexById(ds.all_drivers);
 
       let rows = [];
       if (state.heatmapAll) {
@@ -4062,11 +4146,7 @@
 
       tbody.innerHTML = rows.map((r) => {
         const isSel = state.selectedIndicatorId === r.id;
-        const stTag = r.status === "present"
-          ? '<span class="state-tag rose">PRES</span>'
-          : r.status === "absent"
-            ? '<span class="state-tag emerald">ABS</span>'
-            : '<span class="state-tag nominal">UNASS</span>';
+        const stTag = HEATMAP_STATUS_BADGE[r.status] || '<span class="state-tag nominal">UNASS</span>';
         const d1 = r.log_likelihood_deltas.tier_1_benign;
         const d2 = r.log_likelihood_deltas.tier_2_commercial_fraud;
         const d3 = r.log_likelihood_deltas.tier_3_ci_honeypot;
@@ -4141,8 +4221,7 @@
 
     function renderLedger(ds) {
       const tbody = document.getElementById("ledger-tbody");
-      const driversById = {};
-      for (const d of ds.all_drivers || []) driversById[d.id] = d;
+      const driversById = indexById(ds.all_drivers);
 
       let rows = COMPILED.taxonomy.indicators.map((ind) => {
         const stRec = ds.indicator_states ? ds.indicator_states[ind.id] : null;
@@ -4221,7 +4300,7 @@
         return `<tr class="${isSel ? "row-selected" : ""}" data-ind-id="${escapeHtml(r.id)}">`
           + `<td class="mono" style="font-weight:600;cursor:pointer">${escapeHtml(r.id)}</td>`
           + `<td style="white-space:nowrap">${escapeHtml(r.tierShort)}</td>`
-          + `<td class="prose-cell" style="white-space:nowrap;font-size:11.5px;color:var(--text-secondary)">${escapeHtml(r.stage.replace(/^Stage \d+: /, "S" + (r.stage.match(/\d/) || [""])[0] + " "))}</td>`
+          + `<td class="prose-cell" style="white-space:nowrap;font-size:11.5px;color:var(--text-secondary)">${escapeHtml(r.stage.replace(/^Stage (\d+): /, "S$1 "))}</td>`
           + `<td class="prose-cell">${escapeHtml(r.name)}</td>`
           + `<td>${statusCell}</td>`
           + `<td class="mono" style="color:var(--text-secondary)">${escapeHtml(r.source)}</td>`
@@ -4317,13 +4396,14 @@
       renderSelectionReadout(ds);
       renderHeatmap(ds);
       renderLedger(ds);
-      rebuild3DScene();
+      rebuild3DScene(ds);
     }
 
     function renderDynamicGraphics() {
-      rebuild3DScene();
-      drawTrajectoryChart();
-      renderHeatmap(getActiveDataset());
+      const ds = getActiveDataset();
+      rebuild3DScene(ds);
+      drawTrajectoryChart(ds);
+      renderHeatmap(ds);
     }
 
     function renderAll() {
@@ -4336,26 +4416,33 @@
       renderLedger(ds);
       renderCountermeasuresAndCanary(ds);
       renderSelectionReadout(ds);
-      rebuild3DScene();
-      drawTrajectoryChart();
+      rebuild3DScene(ds);
+      drawTrajectoryChart(ds);
     }
 
     /* =========================================================================
        6. WHAT-IF SENSITIVITY MODE
        ========================================================================= */
-    function toggleWhatIf(enable) {
+    function resetWhatIfFromBase() {
+      const base = getBaseDataset();
+      state.whatIfProfile = base.risk_profile;
+      state.whatIfIndicators = JSON.parse(JSON.stringify(base.indicator_states || {}));
+      invalidateWhatIfCache();
+    }
+
+    function toggleWhatIf(enable, skipRender) {
+      if (state.whatIfEnabled === enable && !enable) return;
       state.whatIfEnabled = enable;
       const btn = document.getElementById("btn-whatif");
       btn.classList.toggle("active-toggle", enable);
       btn.setAttribute("aria-pressed", enable ? "true" : "false");
       if (enable) {
-        const base = getBaseDataset();
-        state.whatIfProfile = base.risk_profile;
-        state.whatIfIndicators = JSON.parse(JSON.stringify(base.indicator_states || {}));
+        resetWhatIfFromBase();
       } else {
         state.whatIfIndicators = null;
+        invalidateWhatIfCache();
       }
-      renderAll();
+      if (!skipRender) renderAll();
     }
 
     function cycleWhatIfIndicator(indId) {
@@ -4376,6 +4463,7 @@
       } else {
         delete state.whatIfIndicators[indId];
       }
+      invalidateWhatIfCache();
       renderAll();
     }
 
@@ -4404,8 +4492,6 @@
     function buildLiveInterviewDataset() {
       const sess = state.interviewSession;
       const report = buildReportFromSession(sess, COMPILED, false);
-      const rulesById = {};
-      for (const r of COMPILED.probes_config.dynamic_followup_rules || []) rulesById[r.rule_id] = r;
       return {
         id: state.interviewDatasetId,
         label: `In-Browser Interview (${sess.session_id})`,
@@ -4419,7 +4505,7 @@
         all_drivers: report.all_drivers,
         indicator_states: JSON.parse(JSON.stringify(sess.indicators || {})),
         trajectory: state.interviewTrajectory.slice(),
-        dynamic_rules_triggered: (sess.dynamic_rules_triggered || []).map((rid) => rulesById[rid]).filter(Boolean),
+        dynamic_rules_triggered: (sess.dynamic_rules_triggered || []).map((rid) => COMPILED.rulesById[rid]).filter(Boolean),
         covered_tiers: (sess.covered_tiers || []).slice(),
         asked_probe_ids: (sess.asked_probe_ids || []).slice(),
         redacted_categories_totals: Object.assign({}, state.interviewRedactedTotals)
@@ -4427,11 +4513,7 @@
     }
 
     function upsertLiveInterviewDataset() {
-      const ds = buildLiveInterviewDataset();
-      const idx = state.datasets.findIndex((d) => d.id === ds.id);
-      if (idx >= 0) state.datasets[idx] = ds;
-      else state.datasets.unshift(ds);
-      state.activeDatasetId = ds.id;
+      upsertDataset(buildLiveInterviewDataset(), false);
     }
 
     function renderQuickConfirmForTier(tierId) {
@@ -4503,7 +4585,7 @@
       }
 
       // Wipe previous volatile interview dataset and What-If state cleanly
-      toggleWhatIf(false);
+      toggleWhatIf(false, true);
       state.datasets = state.datasets.filter((d) => d.source_type !== "browser_interview");
       state.selectedIndicatorId = null;
       state.selectedTierId = null;
@@ -4527,20 +4609,9 @@
         tier: inception.tier,
         question: inception.question
       };
-      state.interviewTrajectory = [{
-        turn: 0,
-        label: "Prior",
-        timestamp: sess.created_at,
-        sanitized_excerpt: `Baseline prior profile (${profile}) before narrative evidence.`,
-        posteriors: priors,
-        composite_risk_score: roundTo((1.0 - priors.tier_1_benign) * 35.0, 1),
-        matched_indicators: [],
-        triggered_dynamic_rules: [],
-        redactions_applied: 0,
-        redacted_categories: {},
-        probe_asked: state.interviewCurrentProbe,
-        next_probe: null
-      }];
+      state.interviewTrajectory = [
+        makePriorTrajectoryEntry(profile, priors, sess.created_at, state.interviewCurrentProbe)
+      ];
 
       state.interviewOpen = true;
       state.interviewLivePreview = false;
@@ -4571,7 +4642,6 @@
         return;
       }
 
-      // Gather scoped quick-confirm observations
       const structuredObs = [];
       for (const [indId, val] of Object.entries(quickConfirmState)) {
         if (val === "present" || val === "absent") {
@@ -4677,7 +4747,7 @@
       state.interviewRedactedTotals = {};
       state.interviewCurrentProbe = null;
       state.interviewDatasetId = null;
-      toggleWhatIf(false);
+      toggleWhatIf(false, true);
 
       document.getElementById("interview-workspace").classList.remove("open");
       document.getElementById("interview-narrative").value = "";
@@ -4685,6 +4755,7 @@
 
       state.datasets = BUNDLE.datasets.slice();
       state.activeDatasetId = BUNDLE.default_dataset_id;
+      invalidateWhatIfCache();
       state.selectedIndicatorId = null;
       state.selectedTierId = null;
       state.selectedTurnIndex = null;
@@ -4697,107 +4768,120 @@
     /* =========================================================================
        8. LOCAL JSON IMPORT / EXPORT & NON-BLOCKING SSE LIVE UPDATE API
        ========================================================================= */
-    function importLocalJsonObject(obj, filename) {
-      let ds = null;
-      if (obj && obj.datasets && Array.isArray(obj.datasets) && obj.datasets.length) {
-        window.updateDashboardData(obj);
-        showNotice(`Loaded full dashboard bundle (${obj.datasets.length} datasets) from ${filename}.`, "info");
+    function buildImportedSessionDataset(payload, filename) {
+      const profile = COMPILED.taxonomy.prior_profiles[payload.risk_profile] ? payload.risk_profile : "standard";
+      const rep = buildReportFromSession(Object.assign({}, payload, { risk_profile: profile }), COMPILED, false);
+      const priors = COMPILED.taxonomy.prior_profiles[profile];
+      const traj = [
+        makePriorTrajectoryEntry(profile, priors, payload.created_at, null, `Baseline prior profile (${profile}).`)
+      ];
+      const cumInds = {};
+      const cumTiers = new Set();
+      for (const th of payload.turn_history || []) {
+        const matched = [];
+        for (const mid of th.matched_indicator_ids || []) {
+          const rec = payload.indicators[mid];
+          if (!rec) continue;
+          cumInds[mid] = rec;
+          cumTiers.add(rec.tier);
+          matched.push(rec);
+        }
+        const snap = scoreIndicators(cumInds, COMPILED, profile, Array.from(cumTiers));
+        traj.push({
+          turn: th.turn, label: "Turn " + th.turn, timestamp: th.timestamp,
+          sanitized_excerpt: th.sanitized_excerpt, posteriors: snap.posteriors,
+          composite_risk_score: snap.composite_risk_score, matched_indicators: matched,
+          triggered_dynamic_rules: [], redactions_applied: th.redactions_in_turn || 0,
+          redacted_categories: {}, probe_asked: null, next_probe: null
+        });
+      }
+      return {
+        id: "imported_session_" + payload.session_id,
+        label: `${filename} (${payload.session_id})`,
+        source_type: "imported_report",
+        risk_profile: profile,
+        session_id: payload.session_id,
+        stage: payload.stage || "completed",
+        generated_at: rep.generated_at,
+        priors: priors,
+        report: rep,
+        all_drivers: rep.all_drivers,
+        indicator_states: payload.indicators,
+        trajectory: traj,
+        dynamic_rules_triggered: (payload.dynamic_rules_triggered || []).map((id) => COMPILED.rulesById[id]).filter(Boolean),
+        covered_tiers: payload.covered_tiers || [],
+        asked_probe_ids: payload.asked_probe_ids || [],
+        redacted_categories_totals: {}
+      };
+    }
+
+    function buildImportedReportDataset(payload, filename) {
+      const profile = COMPILED.taxonomy.prior_profiles[payload.risk_profile] ? payload.risk_profile : "standard";
+      const priors = COMPILED.taxonomy.prior_profiles[profile];
+      const indStates = {};
+      for (const tb of payload.tier_breakdown || []) {
+        for (const id of tb.active_indicators || []) {
+          indStates[id] = { id, tier: tb.tier_id, status: "present", confidence: 0.85, source: "structured", evidence_excerpt: "Imported report.", conflict_flagged: false };
+        }
+        for (const id of tb.disconfirming_indicators || []) {
+          indStates[id] = { id, tier: tb.tier_id, status: "absent", confidence: 0.85, source: "structured", evidence_excerpt: "Imported report.", conflict_flagged: false };
+        }
+      }
+      for (const drv of payload.top_drivers || []) {
+        if (indStates[drv.id]) indStates[drv.id].confidence = drv.confidence;
+      }
+      const coveredTiers = (payload.tier_breakdown || []).filter((t) => t.covered).map((t) => t.tier_id);
+      const scored = scoreIndicators(indStates, COMPILED, profile, coveredTiers);
+      const activeIds = new Set(Object.entries(indStates).filter(([, v]) => v.status === "present").map(([k]) => k));
+      const rules = (COMPILED.probes_config.dynamic_followup_rules || []).filter((r) => (r.trigger_indicators || []).some((id) => activeIds.has(id)));
+      return {
+        id: "imported_report_" + (payload.session_id || Date.now()),
+        label: `${filename} (${payload.session_id || "report"})`,
+        source_type: "imported_report",
+        risk_profile: profile,
+        session_id: payload.session_id || "imported-report",
+        stage: "completed",
+        generated_at: payload.generated_at || utcNowIso(),
+        priors: priors,
+        report: payload,
+        all_drivers: scored.all_drivers,
+        indicator_states: indStates,
+        trajectory: [
+          makePriorTrajectoryEntry(profile, priors, null, null, `Baseline prior profile (${profile}).`),
+          {
+            turn: Math.max(1, (payload.opsec_metadata && payload.opsec_metadata.turn_count) || 1),
+            label: "Final",
+            timestamp: payload.generated_at,
+            sanitized_excerpt: "Imported finalized diagnostic report JSON.",
+            posteriors: payload.posteriors,
+            composite_risk_score: payload.composite_risk_score,
+            matched_indicators: Object.values(indStates),
+            triggered_dynamic_rules: rules,
+            redactions_applied: (payload.opsec_metadata && payload.opsec_metadata.redaction_count) || 0,
+            redacted_categories: {},
+            probe_asked: null,
+            next_probe: null
+          }
+        ],
+        dynamic_rules_triggered: rules,
+        covered_tiers: coveredTiers,
+        asked_probe_ids: [],
+        redacted_categories_totals: {}
+      };
+    }
+
+    function importLocalJsonObject(payload, filename) {
+      if (payload && payload.datasets && Array.isArray(payload.datasets) && payload.datasets.length) {
+        window.updateDashboardData(payload);
+        showNotice(`Loaded full dashboard bundle (${payload.datasets.length} datasets) from ${filename}.`, "info");
         return;
       }
 
-      // Case A: Ephemeral session.json from scripts/honeypot_cli.py
-      if (obj && obj.session_id && obj.indicators && obj.asked_probe_ids) {
-        const profile = COMPILED.taxonomy.prior_profiles[obj.risk_profile] ? obj.risk_profile : "standard";
-        const rep = buildReportFromSession(Object.assign({}, obj, { risk_profile: profile }), COMPILED, false);
-        const priors = COMPILED.taxonomy.prior_profiles[profile];
-        const traj = [{
-          turn: 0, label: "Prior", timestamp: obj.created_at,
-          sanitized_excerpt: `Baseline prior profile (${profile}).`,
-          posteriors: priors, composite_risk_score: roundTo((1 - priors.tier_1_benign) * 35, 1),
-          matched_indicators: [], triggered_dynamic_rules: [], redactions_applied: 0, redacted_categories: {},
-          probe_asked: null, next_probe: null
-        }];
-        const cumInds = {};
-        const cumTiers = new Set();
-        for (const th of obj.turn_history || []) {
-          const matched = [];
-          for (const mid of th.matched_indicator_ids || []) {
-            if (obj.indicators[mid]) {
-              cumInds[mid] = obj.indicators[mid];
-              cumTiers.add(obj.indicators[mid].tier);
-              matched.push(obj.indicators[mid]);
-            }
-          }
-          const snap = scoreIndicators(cumInds, COMPILED, profile, Array.from(cumTiers));
-          traj.push({
-            turn: th.turn, label: "Turn " + th.turn, timestamp: th.timestamp,
-            sanitized_excerpt: th.sanitized_excerpt, posteriors: snap.posteriors,
-            composite_risk_score: snap.composite_risk_score, matched_indicators: matched,
-            triggered_dynamic_rules: [], redactions_applied: th.redactions_in_turn || 0,
-            redacted_categories: {}, probe_asked: null, next_probe: null
-          });
-        }
-        const rulesById = {};
-        for (const r of COMPILED.probes_config.dynamic_followup_rules || []) rulesById[r.rule_id] = r;
-        ds = {
-          id: "imported_session_" + obj.session_id,
-          label: `${filename} (${obj.session_id})`,
-          source_type: "imported_report",
-          risk_profile: profile,
-          session_id: obj.session_id,
-          stage: obj.stage || "completed",
-          generated_at: rep.generated_at,
-          priors: priors,
-          report: rep,
-          all_drivers: rep.all_drivers,
-          indicator_states: obj.indicators,
-          trajectory: traj,
-          dynamic_rules_triggered: (obj.dynamic_rules_triggered || []).map((id) => rulesById[id]).filter(Boolean),
-          covered_tiers: obj.covered_tiers || [],
-          asked_probe_ids: obj.asked_probe_ids || [],
-          redacted_categories_totals: {}
-        };
-      }
-      // Case B: Finalized report.json from scripts/honeypot_cli.py generate-report
-      else if (obj && obj.posteriors && obj.tier_breakdown && obj.classification) {
-        const profile = COMPILED.taxonomy.prior_profiles[obj.risk_profile] ? obj.risk_profile : "standard";
-        const priors = COMPILED.taxonomy.prior_profiles[profile];
-        const indStates = {};
-        for (const tb of obj.tier_breakdown || []) {
-          for (const id of tb.active_indicators || []) {
-            indStates[id] = { id, tier: tb.tier_id, status: "present", confidence: 0.85, source: "structured", evidence_excerpt: "Imported report.", conflict_flagged: false };
-          }
-          for (const id of tb.disconfirming_indicators || []) {
-            indStates[id] = { id, tier: tb.tier_id, status: "absent", confidence: 0.85, source: "structured", evidence_excerpt: "Imported report.", conflict_flagged: false };
-          }
-        }
-        for (const drv of obj.top_drivers || []) {
-          if (indStates[drv.id]) indStates[drv.id].confidence = drv.confidence;
-        }
-        const scored = scoreIndicators(indStates, COMPILED, profile, (obj.tier_breakdown || []).filter((t) => t.covered).map((t) => t.tier_id));
-        const activeIds = new Set(Object.entries(indStates).filter(([, v]) => v.status === "present").map(([k]) => k));
-        const rules = (COMPILED.probes_config.dynamic_followup_rules || []).filter((r) => (r.trigger_indicators || []).some((id) => activeIds.has(id)));
-        ds = {
-          id: "imported_report_" + (obj.session_id || Date.now()),
-          label: `${filename} (${obj.session_id || "report"})`,
-          source_type: "imported_report",
-          risk_profile: profile,
-          session_id: obj.session_id || "imported-report",
-          stage: "completed",
-          generated_at: obj.generated_at || new Date().toISOString(),
-          priors: priors,
-          report: obj,
-          all_drivers: scored.all_drivers,
-          indicator_states: indStates,
-          trajectory: [
-            { turn: 0, label: "Prior", timestamp: null, sanitized_excerpt: `Baseline prior profile (${profile}).`, posteriors: priors, composite_risk_score: roundTo((1 - priors.tier_1_benign) * 35, 1), matched_indicators: [], triggered_dynamic_rules: [], redactions_applied: 0, redacted_categories: {}, probe_asked: null, next_probe: null },
-            { turn: Math.max(1, (obj.opsec_metadata && obj.opsec_metadata.turn_count) || 1), label: "Final", timestamp: obj.generated_at, sanitized_excerpt: "Imported finalized diagnostic report JSON.", posteriors: obj.posteriors, composite_risk_score: obj.composite_risk_score, matched_indicators: Object.values(indStates), triggered_dynamic_rules: rules, redactions_applied: (obj.opsec_metadata && obj.opsec_metadata.redaction_count) || 0, redacted_categories: {}, probe_asked: null, next_probe: null }
-          ],
-          dynamic_rules_triggered: rules,
-          covered_tiers: (obj.tier_breakdown || []).filter((t) => t.covered).map((t) => t.tier_id),
-          asked_probe_ids: [],
-          redacted_categories_totals: {}
-        };
+      let ds = null;
+      if (payload && payload.session_id && payload.indicators && payload.asked_probe_ids) {
+        ds = buildImportedSessionDataset(payload, filename);
+      } else if (payload && payload.posteriors && payload.tier_breakdown && payload.classification) {
+        ds = buildImportedReportDataset(payload, filename);
       }
 
       if (!ds) {
@@ -4805,9 +4889,8 @@
         return;
       }
 
-      toggleWhatIf(false);
-      state.datasets = [ds].concat(state.datasets.filter((d) => d.id !== ds.id));
-      state.activeDatasetId = ds.id;
+      toggleWhatIf(false, true);
+      upsertDataset(ds, true);
       state.interviewOpen = false;
       document.getElementById("interview-workspace").classList.remove("open");
       syncCalmFocusVeil();
@@ -4831,11 +4914,9 @@
         if (!state.datasets.some((d) => d.id === state.activeDatasetId)) {
           state.activeDatasetId = payload.default_dataset_id || state.datasets[0].id;
         }
+        invalidateWhatIfCache();
       } else if (payload.id && payload.report) {
-        const idx = state.datasets.findIndex((d) => d.id === payload.id);
-        if (idx >= 0) state.datasets[idx] = payload;
-        else state.datasets.unshift(payload);
-        state.activeDatasetId = payload.id;
+        upsertDataset(payload, false);
       }
 
       renderAll();
@@ -4863,7 +4944,6 @@
        9. WIRE CONTROLS & INITIALIZE
        ========================================================================= */
     function initControls() {
-      // Populate tier filter dropdown
       const tierSel = document.getElementById("ledger-tier-filter");
       for (const t of COMPILED.taxonomy.tiers) {
         const opt = document.createElement("option");
@@ -4873,8 +4953,9 @@
       }
 
       document.getElementById("dataset-select").addEventListener("change", (e) => {
-        toggleWhatIf(false);
+        toggleWhatIf(false, true);
         state.activeDatasetId = e.target.value;
+        invalidateWhatIfCache();
         state.selectedIndicatorId = null;
         state.selectedTierId = null;
         state.selectedTurnIndex = null;
@@ -4909,12 +4990,11 @@
       document.getElementById("btn-whatif").addEventListener("click", () => toggleWhatIf(!state.whatIfEnabled));
       document.getElementById("btn-whatif-profile").addEventListener("click", () => {
         state.whatIfProfile = state.whatIfProfile === "standard" ? "high_exposure" : "standard";
+        invalidateWhatIfCache();
         renderAll();
       });
       document.getElementById("btn-whatif-reset").addEventListener("click", () => {
-        const base = getBaseDataset();
-        state.whatIfProfile = base.risk_profile;
-        state.whatIfIndicators = JSON.parse(JSON.stringify(base.indicator_states || {}));
+        resetWhatIfFromBase();
         renderAll();
       });
 
@@ -4950,7 +5030,6 @@
         URL.revokeObjectURL(url);
       });
 
-      // Heatmap scope buttons
       document.getElementById("btn-hm-assessed").addEventListener("click", (e) => {
         state.heatmapAll = false;
         e.currentTarget.classList.add("active");
@@ -4964,7 +5043,6 @@
         renderHeatmap(getActiveDataset());
       });
 
-      // Ledger filter & sorting
       document.querySelectorAll("#ledger-status-filters [data-filter]").forEach((btn) => {
         btn.addEventListener("click", () => {
           state.ledgerStatusFilter = btn.dataset.filter;
@@ -4997,7 +5075,6 @@
         });
       });
 
-      // Ctrl/Cmd+Enter submits interview narrative
       document.getElementById("interview-narrative").addEventListener("keydown", (e) => {
         if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
           e.preventDefault();
@@ -5015,7 +5092,7 @@
       });
     }
 
-    initTheme();
+    initTheme(true);
     bind3DEvents();
     initControls();
     initOptionalSSE();

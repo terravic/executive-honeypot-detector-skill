@@ -154,16 +154,16 @@ def test_select_next_probe_triggers_early_stop_with_4_core_tiers_and_high_certai
     # Cover 5 core CI tiers (leaving tier_6_financial uncovered) with high CI posterior.
     session["covered_tiers"] = [
         "tier_1_approach",
-        "tier_2_identity",
+        "tier_2_legend",
         "tier_3_elicitation",
-        "tier_4_acceleration",
+        "tier_4_intimacy",
         "tier_5_technical",
     ]
     session["indicators"] = {
         "AV-01": {"id": "AV-01", "tier": "tier_1_approach", "status": "present", "confidence": 0.95},
-        "LV-02": {"id": "LV-02", "tier": "tier_2_identity", "status": "present", "confidence": 0.95},
+        "LV-02": {"id": "LV-02", "tier": "tier_2_legend", "status": "present", "confidence": 0.95},
         "IE-01": {"id": "IE-01", "tier": "tier_3_elicitation", "status": "present", "confidence": 0.95},
-        "IA-01": {"id": "IA-01", "tier": "tier_4_acceleration", "status": "present", "confidence": 0.95},
+        "IA-01": {"id": "IA-01", "tier": "tier_4_intimacy", "status": "present", "confidence": 0.95},
         "TP-02": {"id": "TP-02", "tier": "tier_5_technical", "status": "present", "confidence": 0.95},
     }
     snap = score_indicators(

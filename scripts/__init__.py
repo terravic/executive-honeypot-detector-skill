@@ -7,10 +7,13 @@ hardcoded system paths.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
 ENV_ASSETS_DIR = "HONEYPOT_SKILL_ASSETS_DIR"
@@ -47,6 +50,33 @@ _VALID_LOG_LEVELS: dict[str, int] = {
     "WARNING": logging.WARNING,
     "ERROR": logging.ERROR,
 }
+VALID_LOG_LEVEL_CHOICES: tuple[str, ...] = tuple(_VALID_LOG_LEVELS.keys())
+
+
+def utc_now() -> str:
+    """Return current UTC timestamp in canonical ISO-8601 Z format."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def emit_json(payload: dict[str, Any]) -> None:
+    """Write a deterministic JSON object to stdout, rejecting NaN/Infinity."""
+    sys.stdout.write(json.dumps(payload, indent=2, allow_nan=False) + "\n")
+
+
+def emit_error(error_type: str, message: str) -> None:
+    """Write a structured JSON error envelope to stderr."""
+    sys.stderr.write(
+        json.dumps(
+            {
+                "status": "error",
+                "error_type": error_type,
+                "message": message,
+            },
+            indent=2,
+            allow_nan=False,
+        )
+        + "\n"
+    )
 
 
 def get_assets_dir(override: str | Path | None = None) -> Path:

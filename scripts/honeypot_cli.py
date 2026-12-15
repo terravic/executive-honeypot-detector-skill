@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,15 @@ _ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(_ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(_ROOT_DIR))
 
-from scripts import SessionError, SkillError, ValidationError, configure_logging
+from scripts import (
+    VALID_LOG_LEVEL_CHOICES,
+    SessionError,
+    SkillError,
+    ValidationError,
+    configure_logging,
+    emit_error,
+    emit_json,
+)
 from scripts.bayesian_scorer import score_indicators
 from scripts.interview_engine import (
     create_session,
@@ -28,30 +37,14 @@ from scripts.interview_engine import (
     save_session_to_file,
 )
 from scripts.report_generator import generate_report
-from scripts.sanitizer import secure_purge_file, validate_safe_path
+from scripts.sanitizer import MAX_NARRATIVE_LENGTH, secure_purge_file, validate_safe_path
 from scripts.taxonomy_engine import (
     LoadedAssets,
     load_and_validate_assets,
     validate_structured_observations,
 )
 
-
-def _emit_json(payload: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload, indent=2, allow_nan=False) + "\n")
-
-
-def _emit_error(error_type: str, message: str) -> None:
-    sys.stderr.write(
-        json.dumps(
-            {
-                "status": "error",
-                "error_type": error_type,
-                "message": message,
-            },
-            indent=2,
-        )
-        + "\n"
-    )
+_NARRATIVE_READ_CHUNK_CHARS = 8192
 
 
 def _parse_json_arg(raw: str | None, field_name: str) -> Any:
@@ -67,8 +60,8 @@ def _load_session_from_args(
     args: argparse.Namespace,
     assets: LoadedAssets | None = None,
 ) -> dict[str, Any]:
-    has_file = getattr(args, "session_file", None) is not None
-    has_json = getattr(args, "session_json", None) is not None
+    has_file = args.session_file is not None
+    has_json = args.session_json is not None
     if has_file and has_json:
         raise ValidationError(
             "Provide either --session-file or --session-json, not both."
@@ -82,13 +75,53 @@ def _load_session_from_args(
     )
 
 
+def _read_bounded_narrative(narrative_path: Path) -> str:
+    """Read a narrative file in bounded chunks so oversized files never exhaust RAM."""
+    parts: list[str] = []
+    started = False
+    buffered_len = 0
+    try:
+        with narrative_path.open("r", encoding="utf-8") as handle:
+            while True:
+                chunk = handle.read(_NARRATIVE_READ_CHUNK_CHARS)
+                if not chunk:
+                    break
+                if "\x00" in chunk:
+                    return "\x00"
+                if not started:
+                    chunk = chunk.lstrip()
+                    if not chunk:
+                        continue
+                    started = True
+                parts.append(chunk)
+                buffered_len += len(chunk)
+                if buffered_len > MAX_NARRATIVE_LENGTH:
+                    combined = "".join(parts)
+                    if len(combined.rstrip()) > MAX_NARRATIVE_LENGTH:
+                        return combined[: MAX_NARRATIVE_LENGTH + 1]
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValidationError(
+            f"Unable to read narrative file ({narrative_path}): {exc}"
+        ) from exc
+    return "".join(parts)
+
+
+def _load_narrative_from_args(args: argparse.Namespace) -> str:
+    if args.narrative is not None and args.narrative_file is not None:
+        raise ValidationError("Provide either --narrative or --narrative-file, not both.")
+    if args.narrative is not None:
+        return args.narrative
+    if args.narrative_file is not None:
+        narrative_path = validate_safe_path(args.narrative_file, must_exist=True)
+        return _read_bounded_narrative(narrative_path)
+    raise ValidationError("Either --narrative or --narrative-file must be provided.")
+
+
 def _cmd_validate_taxonomy(args: argparse.Namespace) -> int:
     assets = load_and_validate_assets(args.assets_dir)
-    tier_counts: dict[str, int] = {}
-    for ind in assets.indicators_by_id.values():
-        tier_counts[ind.tier] = tier_counts.get(ind.tier, 0) + 1
+    tier_counts = dict(Counter(ind.tier for ind in assets.indicators_by_id.values()))
 
-    _emit_json(
+    emit_json(
         {
             "status": "ok",
             "schema_version": assets.taxonomy.get("schema_version"),
@@ -116,7 +149,7 @@ def _cmd_init_session(args: argparse.Namespace) -> int:
         path = save_session_to_file(session, args.session_file)
         saved_path = str(path)
 
-    _emit_json(
+    emit_json(
         {
             "status": "ok",
             "session_file": saved_path,
@@ -130,23 +163,7 @@ def _cmd_init_session(args: argparse.Namespace) -> int:
 def _cmd_analyze_turn(args: argparse.Namespace) -> int:
     assets = load_and_validate_assets(args.assets_dir)
     session = _load_session_from_args(args, assets=assets)
-
-    if args.narrative is not None and args.narrative_file is not None:
-        raise ValidationError("Provide either --narrative or --narrative-file, not both.")
-    if args.narrative is not None:
-        narrative_text = args.narrative
-    elif args.narrative_file is not None:
-        narrative_path = validate_safe_path(args.narrative_file, must_exist=True)
-        try:
-            narrative_text = narrative_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            raise ValidationError(
-                f"Unable to read narrative file ({narrative_path}): {exc}"
-            ) from exc
-    else:
-        raise ValidationError(
-            "Either --narrative or --narrative-file must be provided."
-        )
+    narrative_text = _load_narrative_from_args(args)
 
     observations = _parse_json_arg(args.observations_json, "--observations-json")
     result = process_turn(
@@ -159,7 +176,7 @@ def _cmd_analyze_turn(args: argparse.Namespace) -> int:
     if args.session_file is not None:
         save_session_to_file(result["session"], args.session_file)
 
-    _emit_json(
+    emit_json(
         {
             "status": "ok",
             "session": result["session"],
@@ -217,7 +234,7 @@ def _cmd_score(args: argparse.Namespace) -> int:
         risk_profile=risk_profile,
         covered_tiers=covered_tiers,
     )
-    _emit_json({"status": "ok", "risk_assessment": result})
+    emit_json({"status": "ok", "risk_assessment": result})
     return 0
 
 
@@ -269,7 +286,7 @@ def _cmd_generate_report(args: argparse.Namespace) -> int:
     except OSError as exc:
         raise SessionError(f"Failed to write report output file: {exc}") from exc
 
-    _emit_json(
+    emit_json(
         {
             "status": "ok",
             "report_json": report_bundle["report_json"],
@@ -283,7 +300,7 @@ def _cmd_generate_report(args: argparse.Namespace) -> int:
 
 def _cmd_purge_session(args: argparse.Namespace) -> int:
     details = secure_purge_file(args.session_file)
-    _emit_json({"status": "ok", "purge_details": details})
+    emit_json({"status": "ok", "purge_details": details})
     return 0
 
 
@@ -300,7 +317,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--log-level",
         default=None,
-        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        choices=list(VALID_LOG_LEVEL_CHOICES),
         help="Optional logging verbosity sent strictly to stderr.",
     )
 
@@ -402,10 +419,10 @@ def main(argv: list[str] | None = None) -> int:
         configure_logging(args.log_level)
         return int(args.handler(args))
     except SkillError as exc:
-        _emit_error(type(exc).__name__, str(exc))
+        emit_error(type(exc).__name__, str(exc))
         return exc.exit_code
     except Exception as exc:  # pragma: no cover - defensive fallback
-        _emit_error("UnexpectedError", str(exc))
+        emit_error("UnexpectedError", str(exc))
         return 1
 
 

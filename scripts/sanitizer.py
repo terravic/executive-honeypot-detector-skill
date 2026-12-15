@@ -12,6 +12,7 @@ import os
 import re
 import stat
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable
 
@@ -21,6 +22,8 @@ logger = logging.getLogger("honeypot_skill.sanitizer")
 
 MAX_NARRATIVE_LENGTH = 20000
 MAX_EXCERPT_LENGTH = 280
+_PURGE_CHUNK_SIZE = 65536
+_PURGE_ZERO_CHUNK = b"\x00" * _PURGE_CHUNK_SIZE
 
 # Precompiled patterns ordered from most specific to most general to avoid
 # partial overlaps during deterministic redaction.
@@ -109,6 +112,13 @@ def normalize_sensitive_terms(terms: Iterable[str] | None) -> list[str]:
     return cleaned
 
 
+@lru_cache(maxsize=64)
+def _compile_sensitive_terms_pattern(terms: tuple[str, ...]) -> re.Pattern[str]:
+    """Compile normalized longest-first entity terms into a single alternation regex."""
+    alternation = "|".join(re.escape(term) for term in terms)
+    return re.compile(r"(?<!\w)(?:" + alternation + r")(?!\w)", re.IGNORECASE)
+
+
 def sanitize_text(
     text: str,
     sensitive_terms: Iterable[str] | None = None,
@@ -128,11 +138,8 @@ def sanitize_text(
             categories[token] = categories.get(token, 0) + count
 
     normalized_terms = normalize_sensitive_terms(sensitive_terms)
-    for term in normalized_terms:
-        term_pattern = re.compile(
-            r"(?<!\w)" + re.escape(term) + r"(?!\w)",
-            re.IGNORECASE,
-        )
+    if normalized_terms:
+        term_pattern = _compile_sensitive_terms_pattern(tuple(normalized_terms))
         current, count = term_pattern.subn("[REDACTED_ENTITY]", current)
         if count > 0:
             total_count += count
@@ -152,7 +159,7 @@ def sanitize_text(
 
 def make_safe_excerpt(sanitized_text: str, max_chars: int = MAX_EXCERPT_LENGTH) -> str:
     """Truncate already-sanitized text into a concise, single-line excerpt."""
-    compact = re.sub(r"\s+", " ", sanitized_text).strip()
+    compact = " ".join(sanitized_text.split())
     if len(compact) <= max_chars:
         return compact
     return compact[: max_chars - 3].rstrip() + "..."
@@ -192,12 +199,10 @@ def validate_safe_path(
 
     if allowed_base is not None:
         base_resolved = Path(allowed_base).resolve()
-        try:
-            resolved.relative_to(base_resolved)
-        except ValueError as exc:
+        if not resolved.is_relative_to(base_resolved):
             raise ValidationError(
                 f"Path escapes permitted base directory: {base_resolved}"
-            ) from exc
+            )
 
     if resolved.exists() and resolved.is_dir():
         raise ValidationError(f"Expected a file path, received directory: {resolved}")
@@ -223,9 +228,17 @@ def secure_purge_file(raw_path: str | Path) -> dict[str, object]:
                 raise SessionError(f"Target path is not a regular file: {target}")
             file_size = st.st_size
             with os.fdopen(fd, "r+b") as handle:
+                # Ownership of fd has transferred to handle; prevent double-close in finally.
                 fd = -1
+                remaining = file_size
+                while remaining > 0:
+                    if remaining >= _PURGE_CHUNK_SIZE:
+                        handle.write(_PURGE_ZERO_CHUNK)
+                        remaining -= _PURGE_CHUNK_SIZE
+                    else:
+                        handle.write(b"\x00" * remaining)
+                        remaining = 0
                 if file_size > 0:
-                    handle.write(b"\x00" * file_size)
                     handle.flush()
                     os.fsync(handle.fileno())
         finally:
