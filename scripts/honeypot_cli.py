@@ -78,8 +78,9 @@ def _load_session_from_args(
 def _read_bounded_narrative(narrative_path: Path) -> str:
     """Read a narrative file in bounded chunks so oversized files never exhaust RAM."""
     parts: list[str] = []
-    started = False
-    buffered_len = 0
+    pending_ws: list[str] = []
+    content_len = 0
+    pending_ws_len = 0
     try:
         with narrative_path.open("r", encoding="utf-8") as handle:
             while True:
@@ -87,18 +88,36 @@ def _read_bounded_narrative(narrative_path: Path) -> str:
                 if not chunk:
                     break
                 if "\x00" in chunk:
-                    return "\x00"
-                if not started:
+                    raise ValidationError(
+                        "Narrative input contains illegal null byte characters."
+                    )
+                if content_len == 0:
                     chunk = chunk.lstrip()
                     if not chunk:
                         continue
-                    started = True
-                parts.append(chunk)
-                buffered_len += len(chunk)
-                if buffered_len > MAX_NARRATIVE_LENGTH:
-                    combined = "".join(parts)
-                    if len(combined.rstrip()) > MAX_NARRATIVE_LENGTH:
-                        return combined[: MAX_NARRATIVE_LENGTH + 1]
+                rstripped = chunk.rstrip()
+                if not rstripped:
+                    pending_ws_len += len(chunk)
+                    if content_len + pending_ws_len <= MAX_NARRATIVE_LENGTH:
+                        pending_ws.append(chunk)
+                    elif pending_ws:
+                        pending_ws.clear()
+                    continue
+
+                new_content_len = content_len + pending_ws_len + len(rstripped)
+                if new_content_len > MAX_NARRATIVE_LENGTH:
+                    raise ValidationError(
+                        f"Narrative input exceeds maximum permitted length of {MAX_NARRATIVE_LENGTH} characters."
+                    )
+                if pending_ws:
+                    parts.extend(pending_ws)
+                    pending_ws.clear()
+                parts.append(rstripped)
+                content_len = new_content_len
+                trailing_ws = chunk[len(rstripped) :]
+                pending_ws_len = len(trailing_ws)
+                if trailing_ws and content_len + pending_ws_len <= MAX_NARRATIVE_LENGTH:
+                    pending_ws.append(trailing_ws)
     except (OSError, UnicodeDecodeError) as exc:
         raise ValidationError(
             f"Unable to read narrative file ({narrative_path}): {exc}"

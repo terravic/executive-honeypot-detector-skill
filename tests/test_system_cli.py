@@ -298,3 +298,61 @@ def test_cli_contract_unknown_coverage_purge_ordering_and_flag_conflicts(
             assert not ro_out.exists()
         finally:
             ro_session.chmod(0o644)
+
+
+def test_cli_narrative_file_rejects_oversized_with_straddling_whitespace_and_preserves_valid_padding(
+    tmp_path: Path,
+) -> None:
+    session_file = tmp_path / "bound_session.json"
+    init_p = _run_cli(["init-session", "--session-file", str(session_file)])
+    assert init_p.returncode == 0, init_p.stderr
+
+    # Oversized file whose whitespace straddles MAX_NARRATIVE_LENGTH must fail closed
+    # instead of being silently truncated down to <= 20,000 chars.
+    straddle_file = tmp_path / "oversized_straddle.txt"
+    straddle_file.write_text(("a" * 19999) + "\n\n" + "extra", encoding="utf-8")
+    over_proc = _run_cli(
+        [
+            "analyze-turn",
+            "--session-file",
+            str(session_file),
+            "--narrative-file",
+            str(straddle_file),
+        ]
+    )
+    assert over_proc.returncode == 2
+    assert json.loads(over_proc.stderr)["error_type"] == "ValidationError"
+
+    # Large internal whitespace gap pushing stripped length over 20,000 must also fail closed.
+    gap_file = tmp_path / "oversized_gap.txt"
+    gap_file.write_text("start" + (" " * 25000) + "end", encoding="utf-8")
+    gap_proc = _run_cli(
+        [
+            "analyze-turn",
+            "--session-file",
+            str(session_file),
+            "--narrative-file",
+            str(gap_file),
+        ]
+    )
+    assert gap_proc.returncode == 2
+    assert json.loads(gap_proc.stderr)["error_type"] == "ValidationError"
+
+    # Valid narrative with heavy leading/trailing whitespace must succeed cleanly.
+    padded_file = tmp_path / "valid_padded.txt"
+    padded_file.write_text(
+        (" " * 25000) + "We met at a hotel bar during a conference overseas." + (" " * 25000),
+        encoding="utf-8",
+    )
+    ok_proc = _run_cli(
+        [
+            "analyze-turn",
+            "--session-file",
+            str(session_file),
+            "--narrative-file",
+            str(padded_file),
+        ]
+    )
+    assert ok_proc.returncode == 0, ok_proc.stderr
+    payload = json.loads(ok_proc.stdout)
+    assert any(m["id"] == "AV-01" for m in payload["turn_analysis"]["matched_indicators"])
