@@ -73,6 +73,7 @@ All paths are relative to the project root directory:
 |   `-- taxonomy_engine.py                   # Taxonomy validator and hybrid indicator extractor
 `-- tests/
     |-- __init__.py                          # Test package marker
+    |-- conftest.py                          # Ambient environment isolation fixtures
     |-- fixtures/
     |   `-- synthetic_scenarios.json         # Synthetic multi-turn test scenarios
     |-- test_compliance_audit.py             # Layout, frontmatter, and relative path checks
@@ -262,9 +263,9 @@ Use this workflow when you want to conduct a completely private self-assessment 
 
 #### Step 3: Conduct a Private Self-Service Interview in Volatile Memory
 1. Click **Start New Interview** in the top bar. This clears the demo view and opens a clean interview workspace stored strictly in temporary browser memory (nothing is written to cookies, local storage, or disk).
-2. Choose your **Baseline Risk Profile** (`Standard Executive Exposure` or `High Exposure: M&A / Defense / R&D`) and optionally type names or company terms into **Custom Sensitive Terms** so they are masked automatically.
-3. Keep **Calm Focus Mode** checked if you prefer to hide live risk charts while answering questions, reducing emotional distraction until you are ready to review the results.
-4. Type your response to each prompt using generic labels, optionally click any scoped quick-confirm cues (`Present` or `Absent`), and click **Submit Turn & Advance**.
+2. Choose your **Baseline Exposure Profile** (`Standard Executive` or `High Exposure Role`) and optionally type names or company terms into **Sensitive Terms to Scrub** so they are masked automatically.
+3. Leave **Live Scoring Preview: Off** (Calm Focus Mode) if you prefer to hide live risk charts while answering questions, reducing emotional distraction until you are ready to review the results.
+4. Type your response to each prompt using generic labels, optionally click any scoped quick-confirm cues (`Obs` or `Abs`), and click **Submit Response**.
 5. When ready, click **Synthesize Assessment Now** to reveal your full Bayesian posterior breakdown, interactive 3D Threat Topology, monospaced indicator attribution table, defensive countermeasures, and tailored Canary Protocol guidance.
 
 #### Step 4: Export or Purge Session Memory

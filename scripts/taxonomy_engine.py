@@ -127,6 +127,15 @@ def _parse_asset_float(value: Any, label: str) -> float:
     return fval
 
 
+def _parse_asset_int(value: Any, label: str, default: int) -> int:
+    """Parse a non-boolean integer value from declarative JSON assets."""
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TaxonomyError(f"{label} must be an integer.")
+    return value
+
+
 def _require_non_empty_str(mapping: dict[str, Any], key: str, context: str) -> str:
     """Ensure mapping[key] is a non-empty string or raise TaxonomyError."""
     value = mapping.get(key)
@@ -138,7 +147,7 @@ def _require_non_empty_str(mapping: dict[str, Any], key: str, context: str) -> s
 def _load_json_file(path: Path, label: str) -> dict[str, Any]:
     """Read and parse a JSON asset file with explicit error reporting."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (FileNotFoundError, IsADirectoryError) as exc:
         raise TaxonomyError(f"Required {label} asset file not found: {path}") from exc
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -241,23 +250,26 @@ def _validate_tiers_and_probes(
         if not isinstance(t_id, str) or not t_id or t_id in raw_tiers:
             raise TaxonomyError(f"Duplicate or missing tier id: {t_id!r}")
         _require_non_empty_str(tier_obj, "label", f"Tier '{t_id}'")
-        if baseline_probe not in probes_map:
+        _parse_asset_int(tier_obj.get("priority"), f"Tier '{t_id}' priority", 99)
+        if not isinstance(baseline_probe, str) or baseline_probe not in probes_map:
             raise TaxonomyError(
-                f"Tier '{t_id}' references unknown baseline_probe_id '{baseline_probe}'."
+                f"Tier '{t_id}' references unknown baseline_probe_id {baseline_probe!r}."
             )
         raw_tiers[t_id] = tier_obj
 
     for p_id, p_meta in probes_map.items():
         if not isinstance(p_meta, dict):
             raise TaxonomyError(f"Probe '{p_id}' must be a JSON object.")
-        if p_meta.get("tier") not in raw_tiers:
-            raise TaxonomyError(f"Probe '{p_id}' references unknown tier {p_meta.get('tier')!r}.")
+        p_tier = p_meta.get("tier")
+        if not isinstance(p_tier, str) or p_tier not in raw_tiers:
+            raise TaxonomyError(f"Probe '{p_id}' references unknown tier {p_tier!r}.")
+        _parse_asset_int(p_meta.get("priority"), f"Probe '{p_id}' priority", 0)
         _require_non_empty_str(p_meta, "question", f"Probe '{p_id}'")
 
     # Store tiers in canonical priority order so consumers avoid re-sorting on every call.
     tiers_by_id = {
         t["id"]: t
-        for t in sorted(raw_tiers.values(), key=lambda t: int(t.get("priority", 99)))
+        for t in sorted(raw_tiers.values(), key=lambda t: _parse_asset_int(t.get("priority"), "Tier priority", 99))
     }
     return tiers_by_id, probes_map
 
@@ -285,14 +297,17 @@ def _compile_indicators(
             raise TaxonomyError(f"Duplicate or missing indicator id: {ind_id!r}")
 
         tier_id = item.get("tier")
-        if tier_id not in tiers_by_id:
-            raise TaxonomyError(f"Indicator '{ind_id}' references unknown tier '{tier_id}'.")
+        if not isinstance(tier_id, str) or tier_id not in tiers_by_id:
+            raise TaxonomyError(f"Indicator '{ind_id}' references unknown tier {tier_id!r}.")
 
         followup_id = item.get("followup_probe_id")
-        if followup_id not in probes_map:
+        if not isinstance(followup_id, str) or followup_id not in probes_map:
             raise TaxonomyError(
-                f"Indicator '{ind_id}' references unknown followup_probe_id '{followup_id}'."
+                f"Indicator '{ind_id}' references unknown followup_probe_id {followup_id!r}."
             )
+
+        ind_name = _require_non_empty_str(item, "name", f"Indicator '{ind_id}'")
+        ind_stage = _require_non_empty_str(item, "stage_mapping", f"Indicator '{ind_id}'")
 
         likelihoods = item.get("likelihoods")
         if not isinstance(likelihoods, dict) or set(likelihoods.keys()) != set(HYPOTHESIS_IDS):
@@ -338,8 +353,8 @@ def _compile_indicators(
         indicators_by_id[ind_id] = CompiledIndicator(
             id=ind_id,
             tier=tier_id,
-            stage_mapping=str(item.get("stage_mapping", "")),
-            name=str(item.get("name", "")),
+            stage_mapping=ind_stage,
+            name=ind_name,
             description=str(item.get("description", "")),
             severity_weight=weight,
             likelihoods=parsed_likelihoods,
@@ -376,14 +391,14 @@ def _validate_dynamic_rules(
                 f"Dynamic rule '{r_id}' triggers and priority_probes must be lists."
             )
         for ind_id in trig_list:
-            if ind_id not in indicators_by_id:
+            if not isinstance(ind_id, str) or ind_id not in indicators_by_id:
                 raise TaxonomyError(
-                    f"Dynamic rule '{r_id}' references unknown indicator '{ind_id}'."
+                    f"Dynamic rule '{r_id}' references unknown indicator {ind_id!r}."
                 )
         for p_id in prio_list:
-            if p_id not in probes_map:
+            if not isinstance(p_id, str) or p_id not in probes_map:
                 raise TaxonomyError(
-                    f"Dynamic rule '{r_id}' references unknown probe '{p_id}'."
+                    f"Dynamic rule '{r_id}' references unknown probe {p_id!r}."
                 )
 
 
@@ -392,11 +407,13 @@ def _validate_probes_metadata(
     tiers_by_id: dict[str, dict[str, Any]],
 ) -> None:
     inception = probes_cfg.get("inception_prompt")
+    inception_tier = inception.get("tier") if isinstance(inception, dict) else None
     if (
         not isinstance(inception, dict)
         or not isinstance(inception.get("probe_id"), str)
         or not inception["probe_id"].strip()
-        or inception.get("tier") not in tiers_by_id
+        or not isinstance(inception_tier, str)
+        or inception_tier not in tiers_by_id
         or not isinstance(inception.get("question"), str)
         or not inception["question"].strip()
     ):
@@ -444,7 +461,7 @@ def load_and_validate_assets(assets_dir: str | Path | None = None) -> LoadedAsse
 
     template_path = resolved_dir / "report_template.md"
     try:
-        report_template = template_path.read_text(encoding="utf-8")
+        report_template = template_path.read_text(encoding="utf-8-sig")
     except (FileNotFoundError, IsADirectoryError) as exc:
         raise TaxonomyError(f"Required report template not found: {template_path}") from exc
     except (OSError, UnicodeDecodeError) as exc:
@@ -484,9 +501,9 @@ def validate_structured_observations(
         if not isinstance(entry, dict):
             raise ValidationError(f"Observation entry at index {idx} must be an object.")
         ind_id = entry.get("id")
-        if ind_id not in indicators_by_id:
+        if not isinstance(ind_id, str) or ind_id not in indicators_by_id:
             raise ValidationError(
-                f"Observation entry at index {idx} references unknown indicator id '{ind_id}'."
+                f"Observation entry at index {idx} references unknown indicator id {ind_id!r}."
             )
         if ind_id in seen_ids:
             raise ValidationError(
@@ -494,9 +511,9 @@ def validate_structured_observations(
             )
         seen_ids.add(ind_id)
         status = entry.get("status")
-        if status not in VALID_STATUSES:
+        if not isinstance(status, str) or status not in VALID_STATUSES:
             raise ValidationError(
-                f"Observation '{ind_id}' has invalid status '{status}'. "
+                f"Observation '{ind_id}' has invalid status {status!r}. "
                 f"Allowed values: {sorted(VALID_STATUSES)}."
             )
         raw_conf = entry.get("confidence", 0.85)

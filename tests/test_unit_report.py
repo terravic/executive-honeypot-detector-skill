@@ -55,3 +55,14 @@ def test_report_generator_marks_low_coverage_blind_spots_explicitly() -> None:
     assert r_json["confidence"]["level"] == "low"
     assert len(r_json["blind_spots"]) >= 4
     assert "PRELIMINARY ASSESSMENT NOTICE" in r_md
+
+
+def test_report_generator_normalizes_unknown_canary_domain() -> None:
+    assets = load_and_validate_assets()
+    session = create_session(risk_profile="standard", assets=assets)
+    session["inferred_canary_domain"] = "unknown_custom_domain"
+
+    bundle = generate_report(session, assets=assets)
+    canary = bundle["report_json"]["canary_protocol"]
+    assert canary["domain_key"] == "general_operations"
+    assert canary["domain_label"] == assets.probes_config["canary_protocols"]["general_operations"]["domain_label"]

@@ -364,6 +364,9 @@ def test_dashboard_html_escapes_script_breakout_and_enforces_xss_and_runtime_gua
         assert "renderTurnLog();" not in src
         assert "renderTurnLog(getActiveDataset())" in src
         assert "resolved.origin !== window.location.origin" in src
+        assert "pointercancel" in src
+        assert 'aria-sort="' in src
+        assert 'aria-label="Filter indicators by ID, name, or stage"' in src
 
 
 def test_build_dashboard_report_json_validation_and_theme_resilience(
@@ -450,18 +453,58 @@ def test_build_dashboard_report_json_validation_and_theme_resilience(
     assert json.loads(bad_env.stderr)["error_type"] == "ValidationError"
 
     # detect_system_theme must not crash when Path.home() raises RuntimeError.
-    monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(
-        build_dashboard.subprocess,
-        "run",
-        lambda *a, **kw: (_ for _ in ()).throw(OSError("no gsettings")),
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "platform", "linux")
+        mp.setattr(
+            build_dashboard.subprocess,
+            "run",
+            lambda *a, **kw: (_ for _ in ()).throw(OSError("no gsettings")),
+        )
+        mp.setattr(
+            build_dashboard.Path,
+            "home",
+            staticmethod(lambda: (_ for _ in ()).throw(RuntimeError("no home"))),
+        )
+        assert build_dashboard.detect_system_theme() == "light"
+
+    # Explicit missing or malformed scenarios_path must fail closed with ValidationError.
+    with pytest.raises(build_dashboard.ValidationError):
+        build_dashboard.build_dashboard_bundle(
+            include_reference_scenarios=True,
+            scenarios_path=tmp_path / "missing_scenarios.json",
+        )
+    bad_sc = tmp_path / "bad_scenarios.json"
+    bad_sc.write_text("[]", encoding="utf-8")
+    with pytest.raises(build_dashboard.ValidationError):
+        build_dashboard.build_dashboard_bundle(
+            include_reference_scenarios=True,
+            scenarios_path=bad_sc,
+        )
+
+    # UTF-8 BOM report JSON must load cleanly; unhashable confidence.level must fail closed.
+    sample_rep = json.loads(
+        (PROJECT_ROOT / "examples" / "sample_report.json").read_text(encoding="utf-8")
     )
-    monkeypatch.setattr(
-        build_dashboard.Path,
-        "home",
-        staticmethod(lambda: (_ for _ in ()).throw(RuntimeError("no home"))),
+    bom_rep = tmp_path / "bom_report.json"
+    bom_rep.write_bytes(b"\xef\xbb\xbf" + json.dumps(sample_rep).encode("utf-8"))
+    bom_dash = tmp_path / "bom_dash.html"
+    bom_proc = _run_py(
+        BUILDER_CLI,
+        ["--report-json", str(bom_rep), "--output", str(bom_dash), "--no-scenarios"],
     )
-    assert build_dashboard.detect_system_theme() == "light"
+    assert bom_proc.returncode == 0, bom_proc.stderr
+    assert bom_dash.is_file()
+
+    bad_level_rep = json.loads(json.dumps(sample_rep))
+    bad_level_rep["confidence"]["level"] = ["high"]
+    bad_level_file = tmp_path / "bad_level_report.json"
+    bad_level_file.write_text(json.dumps(bad_level_rep), encoding="utf-8")
+    bad_level_proc = _run_py(
+        BUILDER_CLI,
+        ["--report-json", str(bad_level_file), "--output", str(out_html), "--no-scenarios"],
+    )
+    assert bad_level_proc.returncode == 2
+    assert json.loads(bad_level_proc.stderr)["error_type"] == "ValidationError"
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js runtime not available")
@@ -521,6 +564,17 @@ if (escapeHtml("a'b\\"c<d>e&f") !== "a&#39;b&quot;c&lt;d&gt;e&amp;f") {{
 }}
 if (escapeHtml(0) !== "0" || escapeHtml(false) !== "false") {{
   throw new Error("escapeHtml falsy failure");
+}}
+
+// 5. scoreIndicators tolerates null indicator records & buildReportFromSession normalizes unknown canary domain.
+const nullSafe = window.HoneypotEngine.scoreIndicators({{ "AV-01": null }}, compiled, "standard", []);
+if (nullSafe.indicators_summary.present_count !== 0) {{
+  throw new Error("null indicator record was not ignored");
+}}
+const customDomainSess = Object.assign({{}}, sess, {{ inferred_canary_domain: "nonexistent_domain" }});
+const customRep = window.HoneypotEngine.buildReportFromSession(customDomainSess, compiled, false);
+if (customRep.canary_protocol.domain_key !== "general_operations") {{
+  throw new Error("JS canary domain_key not normalized: " + customRep.canary_protocol.domain_key);
 }}
 process.stdout.write("OK");
 """,

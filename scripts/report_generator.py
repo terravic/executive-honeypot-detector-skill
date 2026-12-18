@@ -38,9 +38,11 @@ def generate_report(
 
     class_id = risk["classification"]["id"]
     cm_block = loaded.probes_config["countermeasures"][class_id]
-    canary_domain = validated_session.get("inferred_canary_domain", "general_operations")
     canary_map = loaded.probes_config["canary_protocols"]
-    canary_entry = canary_map.get(canary_domain, canary_map["general_operations"])
+    canary_domain = validated_session.get("inferred_canary_domain", "general_operations")
+    if canary_domain not in canary_map:
+        canary_domain = "general_operations"
+    canary_entry = canary_map[canary_domain]
     disclaimer = loaded.probes_config["legal_disclaimer"]
 
     canary_recommended = class_id == "tier_3_ci_honeypot" or (

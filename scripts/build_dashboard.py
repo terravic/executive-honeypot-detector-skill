@@ -43,7 +43,7 @@ from scripts.interview_engine import (
     validate_session_dict,
 )
 from scripts.report_generator import generate_report
-from scripts.sanitizer import sanitize_text, validate_safe_path
+from scripts.sanitizer import atomic_write_bytes, sanitize_text, validate_safe_path
 from scripts.taxonomy_engine import HYPOTHESIS_IDS, LoadedAssets, load_and_validate_assets
 
 DEFAULT_OUTPUT_PATH = PROJECT_ROOT / "dashboard.html"
@@ -456,6 +456,9 @@ def _validate_optional_report_sections(report_obj: dict[str, Any]) -> None:
 
     if "legal_disclaimer" in report_obj and not isinstance(report_obj["legal_disclaimer"], str):
         raise ValidationError("Report JSON 'legal_disclaimer' must be a string.")
+    for opt_str in ("session_id", "generated_at"):
+        if opt_str in report_obj and not isinstance(report_obj[opt_str], str):
+            raise ValidationError(f"Report JSON '{opt_str}' must be a string.")
 
 
 def validate_report_dict(report_obj: Any, assets: LoadedAssets) -> dict[str, Any]:
@@ -505,7 +508,8 @@ def validate_report_dict(report_obj: Any, assets: LoadedAssets) -> dict[str, Any
     conf = report_obj["confidence"]
     if not isinstance(conf, dict):
         raise ValidationError("Report JSON 'confidence' must be an object.")
-    if conf.get("level") not in {"low", "moderate", "high"}:
+    conf_level = conf.get("level")
+    if not isinstance(conf_level, str) or conf_level not in {"low", "moderate", "high"}:
         raise ValidationError("Report JSON 'confidence.level' must be 'low', 'moderate', or 'high'.")
     if not isinstance(conf.get("insufficient_data"), bool):
         raise ValidationError("Report JSON 'confidence.insufficient_data' must be a boolean.")
@@ -657,11 +661,27 @@ def build_dashboard_bundle(
     if include_reference_scenarios:
         sc_path = scenarios_path or DEFAULT_SCENARIOS_PATH
         try:
-            raw = json.loads(sc_path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, IsADirectoryError):
+            raw = json.loads(sc_path.read_text(encoding="utf-8-sig"))
+        except (FileNotFoundError, IsADirectoryError) as exc:
+            if scenarios_path is not None:
+                raise ValidationError(
+                    f"Reference scenarios file not found: {sc_path}"
+                ) from exc
             raw = None
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValidationError(
+                f"Unable to read or parse reference scenarios ({sc_path}): {exc}"
+            ) from exc
         if raw is not None:
-            for sc in raw.get("scenarios", []):
+            if not isinstance(raw, dict) or not isinstance(raw.get("scenarios", []), list):
+                raise ValidationError(
+                    f"Reference scenarios file ({sc_path}) must be a JSON object with a 'scenarios' list."
+                )
+            for idx, sc in enumerate(raw.get("scenarios", [])):
+                if not isinstance(sc, dict) or not isinstance(sc.get("id"), str) or not isinstance(sc.get("label"), str):
+                    raise ValidationError(
+                        f"Reference scenario at index {idx} in {sc_path} must be an object with string 'id' and 'label'."
+                    )
                 datasets.append(build_scenario_dataset(sc, loaded))
 
     if not datasets:
@@ -696,7 +716,7 @@ def render_dashboard_html(
     """Inject the JSON data bundle safely into assets/dashboard_template.html."""
     template_path = get_assets_dir(assets_dir) / "dashboard_template.html"
     try:
-        template = template_path.read_text(encoding="utf-8")
+        template = template_path.read_text(encoding="utf-8-sig")
     except (FileNotFoundError, IsADirectoryError) as exc:
         raise ValidationError(f"Dashboard template not found: {template_path}") from exc
     except (OSError, UnicodeDecodeError) as exc:
@@ -739,8 +759,7 @@ def write_dashboard(
     encoded_html = html.encode("utf-8")
     target = validate_safe_path(output_path, must_exist=False)
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(encoded_html)
+        atomic_write_bytes(target, encoded_html)
     except OSError as exc:
         raise SessionError(f"Failed to write dashboard HTML ({target}): {exc}") from exc
 
@@ -828,7 +847,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.report_json is not None:
             rep_path = validate_safe_path(args.report_json, must_exist=True)
             try:
-                report_obj = json.loads(rep_path.read_text(encoding="utf-8"))
+                report_obj = json.loads(rep_path.read_text(encoding="utf-8-sig"))
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise ValidationError(
                     f"Unable to read or parse report JSON ({rep_path}): {exc}"

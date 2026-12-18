@@ -128,6 +128,8 @@ def test_validate_structured_observations_rejects_booleans_nan_and_duplicates() 
         [{"id": "AV-01", "status": "present", "confidence": float("nan")}],
         [{"id": "AV-01", "status": "present", "confidence": float("inf")}],
         [{"id": "AV-01", "status": "present", "evidence": ["not", "a", "string"]}],
+        [{"id": ["AV-01"], "status": "present", "confidence": 0.9}],
+        [{"id": "AV-01", "status": ["present"], "confidence": 0.9}],
         [
             {"id": "AV-01", "status": "present", "confidence": 0.9},
             {"id": "AV-01", "status": "absent", "confidence": 0.9},
@@ -180,6 +182,38 @@ def test_load_and_validate_assets_enforces_executor_parity(tmp_path: Path) -> No
         load_and_validate_assets(
             _write_assets("bad_tpl", template_text="Broken {unknown_field} placeholder")
         )
+
+    # Non-integer priority on tiers/probes and unhashable IDs must raise TaxonomyError.
+    bad_tier_prio = json.loads(json.dumps(assets.taxonomy))
+    bad_tier_prio["tiers"][0]["priority"] = "high"
+    with pytest.raises(TaxonomyError):
+        load_and_validate_assets(_write_assets("bad_tier_prio", tax_override=bad_tier_prio))
+
+    bad_probe_prio = json.loads(json.dumps(assets.probes_config))
+    first_probe = next(iter(bad_probe_prio["probes"]))
+    bad_probe_prio["probes"][first_probe]["priority"] = True
+    with pytest.raises(TaxonomyError):
+        load_and_validate_assets(_write_assets("bad_probe_prio", probes_override=bad_probe_prio))
+
+    bad_unhashable_tier = json.loads(json.dumps(assets.taxonomy))
+    bad_unhashable_tier["indicators"][0]["tier"] = ["tier_1_approach"]
+    with pytest.raises(TaxonomyError):
+        load_and_validate_assets(_write_assets("bad_unhash_ind", tax_override=bad_unhashable_tier))
+
+    # UTF-8 BOM-encoded JSON assets must load cleanly.
+    bom_dir = tmp_path / "bom_assets"
+    bom_dir.mkdir()
+    (bom_dir / "indicators_taxonomy.json").write_bytes(
+        b"\xef\xbb\xbf" + json.dumps(assets.taxonomy).encode("utf-8")
+    )
+    (bom_dir / "probes_and_countermeasures.json").write_bytes(
+        b"\xef\xbb\xbf" + json.dumps(assets.probes_config).encode("utf-8")
+    )
+    (bom_dir / "report_template.md").write_bytes(
+        b"\xef\xbb\xbf" + assets.report_template.encode("utf-8")
+    )
+    bom_loaded = load_and_validate_assets(bom_dir)
+    assert len(bom_loaded.indicators_by_id) == EXPECTED_INDICATOR_COUNT
 
 
 def test_extract_indicators_redos_latency_and_bounded_patterns() -> None:

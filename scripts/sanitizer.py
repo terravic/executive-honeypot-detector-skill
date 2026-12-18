@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import stat
+import tempfile
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -184,33 +185,75 @@ def validate_safe_path(
         raise ValidationError(
             "Relative parent traversal ('..') is prohibited in file paths."
         )
-    if candidate.is_symlink():
-        raise ValidationError(
-            f"Symbolic links are prohibited in file paths: {candidate}"
-        )
-    if not candidate.is_absolute():
-        for parent in candidate.parents:
-            if parent != Path(".") and parent.is_symlink():
+    try:
+        if candidate.is_symlink():
+            raise ValidationError(
+                f"Symbolic links are prohibited in file paths: {candidate}"
+            )
+        if not candidate.is_absolute():
+            for parent in candidate.parents:
+                if parent != Path(".") and parent.is_symlink():
+                    raise ValidationError(
+                        f"Symbolic links are prohibited in file paths: {parent}"
+                    )
+
+        resolved = candidate.resolve()
+
+        if allowed_base is not None:
+            base_resolved = Path(allowed_base).resolve()
+            if not resolved.is_relative_to(base_resolved):
                 raise ValidationError(
-                    f"Symbolic links are prohibited in file paths: {parent}"
+                    f"Path escapes permitted base directory: {base_resolved}"
                 )
 
-    resolved = candidate.resolve()
+        if resolved.exists() and resolved.is_dir():
+            raise ValidationError(f"Expected a file path, received directory: {resolved}")
 
-    if allowed_base is not None:
-        base_resolved = Path(allowed_base).resolve()
-        if not resolved.is_relative_to(base_resolved):
-            raise ValidationError(
-                f"Path escapes permitted base directory: {base_resolved}"
-            )
-
-    if resolved.exists() and resolved.is_dir():
-        raise ValidationError(f"Expected a file path, received directory: {resolved}")
-
-    if must_exist and not resolved.exists():
-        raise SessionError(f"Required file does not exist: {resolved}")
+        if must_exist and not resolved.exists():
+            raise SessionError(f"Required file does not exist: {resolved}")
+    except (OSError, ValueError) as exc:
+        raise ValidationError(f"Invalid or inaccessible file path ({raw_str!r}): {exc}") from exc
 
     return resolved
+
+
+def stage_atomic_write_bytes(target: Path, data: bytes) -> Path:
+    """Write bytes to a same-directory temporary file, flushed and closed for os.replace."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return tmp_path
+
+
+def atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Atomically write bytes to target using a same-directory temp file and os.replace."""
+    tmp_path = stage_atomic_write_bytes(target, data)
+    try:
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def secure_purge_file(raw_path: str | Path) -> dict[str, object]:
@@ -219,7 +262,7 @@ def secure_purge_file(raw_path: str | Path) -> dict[str, object]:
     if not target.is_file():
         raise SessionError(f"Target path is not a regular file: {target}")
 
-    open_flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    open_flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(target, open_flags)
         try:

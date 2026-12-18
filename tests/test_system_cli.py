@@ -356,3 +356,98 @@ def test_cli_narrative_file_rejects_oversized_with_straddling_whitespace_and_pre
     assert ok_proc.returncode == 0, ok_proc.stderr
     payload = json.loads(ok_proc.stdout)
     assert any(m["id"] == "AV-01" for m in payload["turn_analysis"]["matched_indicators"])
+
+
+def test_cli_bom_narrative_null_observations_and_safe_purge_staging(
+    tmp_path: Path,
+) -> None:
+    session_file = tmp_path / "bom_session.json"
+    init_p = _run_cli(["init-session", "--session-file", str(session_file)])
+    assert init_p.returncode == 0, init_p.stderr
+
+    # UTF-8 BOM narrative file must decode cleanly without leading BOM pollution.
+    bom_narr = tmp_path / "bom_narr.txt"
+    bom_narr.write_bytes(
+        b"\xef\xbb\xbfWe met at a hotel bar during a conference overseas."
+    )
+    bom_proc = _run_cli(
+        [
+            "analyze-turn",
+            "--session-file",
+            str(session_file),
+            "--narrative-file",
+            str(bom_narr),
+        ]
+    )
+    assert bom_proc.returncode == 0, bom_proc.stderr
+    turn_out = json.loads(bom_proc.stdout)
+    assert not turn_out["turn_analysis"]["sanitized_excerpt"].startswith("\ufeff")
+
+    # BOM-only + whitespace narrative file must fail closed as empty (exit 2).
+    bom_empty = tmp_path / "bom_empty.txt"
+    bom_empty.write_bytes(b"\xef\xbb\xbf   \n\t ")
+    empty_proc = _run_cli(
+        [
+            "analyze-turn",
+            "--session-file",
+            str(session_file),
+            "--narrative-file",
+            str(bom_empty),
+        ]
+    )
+    assert empty_proc.returncode == 2
+    assert json.loads(empty_proc.stderr)["error_type"] == "ValidationError"
+
+    # Explicit --observations-json null must fail closed in both score and analyze-turn.
+    null_score = _run_cli(["score", "--observations-json", "null"])
+    assert null_score.returncode == 2
+    assert json.loads(null_score.stderr)["error_type"] == "ValidationError"
+
+    null_turn = _run_cli(
+        [
+            "analyze-turn",
+            "--session-file",
+            str(session_file),
+            "--narrative",
+            "Met abroad.",
+            "--observations-json",
+            "null",
+        ]
+    )
+    assert null_turn.returncode == 2
+    assert json.loads(null_turn.stderr)["error_type"] == "ValidationError"
+
+    # Output path colliding with --session-file must fail closed without purging session.
+    collide_proc = _run_cli(
+        [
+            "generate-report",
+            "--session-file",
+            str(session_file),
+            "--output-json",
+            str(session_file),
+            "--purge-session",
+        ]
+    )
+    assert collide_proc.returncode == 2
+    assert session_file.exists()
+
+    # Unwritable output directory must fail closed BEFORE purging the session file.
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        ro_dir = tmp_path / "ro_out_dir"
+        ro_dir.mkdir()
+        ro_dir.chmod(0o555)
+        try:
+            fail_out = _run_cli(
+                [
+                    "generate-report",
+                    "--session-file",
+                    str(session_file),
+                    "--output-json",
+                    str(ro_dir / "report.json"),
+                    "--purge-session",
+                ]
+            )
+            assert fail_out.returncode == 2
+            assert session_file.exists()
+        finally:
+            ro_dir.chmod(0o755)

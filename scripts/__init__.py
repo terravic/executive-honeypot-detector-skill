@@ -91,15 +91,25 @@ def get_assets_dir(override: str | Path | None = None) -> Path:
         raw = str(override).strip()
         if not raw:
             raise ValidationError("--assets-dir override must not be empty.")
-        return Path(raw).expanduser().resolve()
-    if ENV_ASSETS_DIR in os.environ:
-        env_val = os.environ[ENV_ASSETS_DIR].strip()
-        if not env_val:
+        source = "--assets-dir"
+    elif ENV_ASSETS_DIR in os.environ:
+        raw = os.environ[ENV_ASSETS_DIR].strip()
+        if not raw:
             raise ValidationError(
                 f"Environment variable {ENV_ASSETS_DIR} is set but empty."
             )
-        return Path(env_val).expanduser().resolve()
-    return (PROJECT_ROOT / "assets").resolve()
+        source = ENV_ASSETS_DIR
+    else:
+        return (PROJECT_ROOT / "assets").resolve()
+
+    if "\x00" in raw:
+        raise ValidationError(f"Assets directory path from {source} contains illegal null bytes.")
+    try:
+        return Path(raw).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValidationError(
+            f"Invalid assets directory path from {source} ({raw!r}): {exc}"
+        ) from exc
 
 
 def configure_logging(level_override: str | None = None) -> logging.Logger:

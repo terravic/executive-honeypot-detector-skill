@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from scripts import ValidationError
-from scripts.bayesian_scorer import score_indicators
+from scripts.bayesian_scorer import compute_indicator_drivers, score_indicators
 from scripts.taxonomy_engine import load_and_validate_assets
 
 
@@ -103,11 +103,26 @@ def test_bayesian_rejects_nan_inf_bool_and_out_of_range_confidence() -> None:
                 assets,
             )
 
+    for bad_status in ("bogus", ["present"], {}):
+        with pytest.raises(ValidationError):
+            score_indicators(
+                {"AV-01": {"id": "AV-01", "status": bad_status, "confidence": 0.9}},
+                assets,
+            )
+
     with pytest.raises(ValidationError):
-        score_indicators(
-            {"AV-01": {"id": "AV-01", "status": "bogus", "confidence": 0.9}},
-            assets,
-        )
+        score_indicators({}, assets, risk_profile=["standard"])  # type: ignore[arg-type]
+
+    # top_drivers and compute_indicator_drivers must report identical rounded confidence.
+    scored = score_indicators(
+        {"AV-01": {"id": "AV-01", "status": "present", "confidence": 0.123456}},
+        assets,
+    )
+    all_drv = compute_indicator_drivers(
+        {"AV-01": {"id": "AV-01", "status": "present", "confidence": 0.123456}},
+        assets,
+    )
+    assert scored["top_drivers"][0]["confidence"] == all_drv[0]["confidence"] == 0.1235
 
     # Zero-confidence entries must be ignored consistently across counts and tier breakdown.
     zero = score_indicators(

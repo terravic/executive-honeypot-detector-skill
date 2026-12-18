@@ -18,6 +18,7 @@ from typing import Any
 from scripts import SessionError, ValidationError, utc_now
 from scripts.bayesian_scorer import score_indicators
 from scripts.sanitizer import (
+    atomic_write_bytes,
     make_safe_excerpt,
     normalize_sensitive_terms,
     sanitize_text,
@@ -68,9 +69,9 @@ def create_session(
 ) -> dict[str, Any]:
     """Initialize a fresh ephemeral diagnostic session."""
     loaded = assets or load_and_validate_assets()
-    if risk_profile not in loaded.taxonomy["prior_profiles"]:
+    if not isinstance(risk_profile, str) or risk_profile not in loaded.taxonomy["prior_profiles"]:
         raise ValidationError(
-            f"Unsupported risk_profile '{risk_profile}'. "
+            f"Unsupported risk_profile {risk_profile!r}. "
             f"Allowed: {sorted(loaded.taxonomy['prior_profiles'].keys())}."
         )
 
@@ -108,7 +109,7 @@ def _validate_session_indicators(indicators: Any) -> None:
         if not isinstance(rec, dict):
             raise SessionError(f"Session indicator '{ind_id}' must be a JSON object.")
         status = rec.get("status")
-        if status not in VALID_STATUSES:
+        if not isinstance(status, str) or status not in VALID_STATUSES:
             raise SessionError(
                 f"Session indicator '{ind_id}' has invalid status {status!r}."
             )
@@ -121,6 +122,53 @@ def _validate_session_indicators(indicators: Any) -> None:
         if not math.isfinite(conf) or conf < 0.0 or conf > 1.0:
             raise SessionError(
                 f"Session indicator '{ind_id}' confidence={conf} must be in [0.0, 1.0]."
+            )
+        for str_k in ("id", "tier", "source", "evidence_excerpt"):
+            if str_k in rec and rec[str_k] is not None and not isinstance(rec[str_k], str):
+                raise SessionError(
+                    f"Session indicator '{ind_id}' field '{str_k}' must be a string."
+                )
+        if "conflict_flagged" in rec and not isinstance(rec["conflict_flagged"], bool):
+            raise SessionError(
+                f"Session indicator '{ind_id}' field 'conflict_flagged' must be a boolean."
+            )
+
+
+def _validate_turn_history(history: Any) -> None:
+    if not isinstance(history, list):
+        raise SessionError("Session field 'turn_history' must be a list of objects.")
+    for idx, entry in enumerate(history):
+        if not isinstance(entry, dict):
+            raise SessionError(f"Session field 'turn_history[{idx}]' must be an object.")
+        if "turn" in entry:
+            turn_val = entry["turn"]
+            if isinstance(turn_val, bool) or not isinstance(turn_val, int) or turn_val < 0:
+                raise SessionError(
+                    f"Session field 'turn_history[{idx}].turn' must be a non-negative integer."
+                )
+        if "redactions_in_turn" in entry:
+            red_val = entry["redactions_in_turn"]
+            if isinstance(red_val, bool) or not isinstance(red_val, int) or red_val < 0:
+                raise SessionError(
+                    f"Session field 'turn_history[{idx}].redactions_in_turn' must be a non-negative integer."
+                )
+        if "matched_indicator_ids" in entry:
+            mids = entry["matched_indicator_ids"]
+            if not isinstance(mids, list) or not all(isinstance(x, str) for x in mids):
+                raise SessionError(
+                    f"Session field 'turn_history[{idx}].matched_indicator_ids' must be a list of strings."
+                )
+        if "sanitized_excerpt" in entry and not isinstance(entry["sanitized_excerpt"], str):
+            raise SessionError(
+                f"Session field 'turn_history[{idx}].sanitized_excerpt' must be a string."
+            )
+        if (
+            "timestamp" in entry
+            and entry["timestamp"] is not None
+            and not isinstance(entry["timestamp"], str)
+        ):
+            raise SessionError(
+                f"Session field 'turn_history[{idx}].timestamp' must be a string or null."
             )
 
 
@@ -151,8 +199,9 @@ def validate_session_dict(
     last_tier = data.get("last_probe_tier")
     if last_tier is not None and not isinstance(last_tier, str):
         raise SessionError("Session field 'last_probe_tier' must be a string or null.")
-    if data.get("stage") not in VALID_SESSION_STAGES:
-        raise SessionError(f"Invalid session stage: {data.get('stage')!r}.")
+    stage = data.get("stage")
+    if not isinstance(stage, str) or stage not in VALID_SESSION_STAGES:
+        raise SessionError(f"Invalid session stage: {stage!r}.")
 
     allowed_profiles = (
         set(assets.taxonomy["prior_profiles"].keys())
@@ -191,9 +240,7 @@ def validate_session_dict(
             raise SessionError("Session field 'sensitive_terms' must be a list of strings.")
 
     if "turn_history" in data:
-        history = data["turn_history"]
-        if not isinstance(history, list) or not all(isinstance(x, dict) for x in history):
-            raise SessionError("Session field 'turn_history' must be a list of objects.")
+        _validate_turn_history(data["turn_history"])
 
     _validate_session_indicators(data.get("indicators"))
     return data
@@ -206,7 +253,7 @@ def load_session_from_file(
     """Load and validate an ephemeral session JSON file."""
     target = validate_safe_path(path, must_exist=True)
     try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
+        raw = json.loads(target.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SessionError(f"Failed to read or parse session file ({target}): {exc}") from exc
     return validate_session_dict(raw, assets=assets)
@@ -225,13 +272,11 @@ def load_session_from_json(
 
 
 def save_session_to_file(session: dict[str, Any], path: str | Path) -> Path:
-    """Persist a sanitized ephemeral session JSON to disk."""
+    """Persist a sanitized ephemeral session JSON to disk atomically."""
     target = validate_safe_path(path, must_exist=False)
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(
-            json.dumps(session, indent=2, allow_nan=False), encoding="utf-8"
-        )
+        payload = json.dumps(session, indent=2, allow_nan=False).encode("utf-8")
+        atomic_write_bytes(target, payload)
     except OSError as exc:
         raise SessionError(f"Failed to write session file ({target}): {exc}") from exc
     return target

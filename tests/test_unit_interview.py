@@ -133,19 +133,36 @@ def test_validate_session_dict_rejects_corrupt_types_and_nan_confidence() -> Non
 
     corruptions = [
         {"risk_profile": "bogus_profile"},
+        {"stage": ["inception"]},
         {"turn_count": True},
         {"redaction_count": -1},
         {"pending_followup_probes": "not-a-list"},
         {"inferred_canary_domain": ["unhashable"]},
         {"last_probe_tier": ["unhashable"]},
+        {"indicators": {"AV-01": {"status": ["present"], "confidence": 0.9}}},
+        {"indicators": {"AV-01": {"status": "present", "confidence": 0.9, "tier": ["bad"]}}},
         {"indicators": {"AV-01": {"status": "present", "confidence": float("nan")}}},
         {"indicators": {"AV-01": {"status": "present", "confidence": 5.0}}},
         {"indicators": {"AV-01": {"status": "present", "confidence": True}}},
+        {"turn_history": [{"turn": "bad", "sanitized_excerpt": "x"}]},
+        {"turn_history": [{"turn": 1, "redactions_in_turn": True}]},
+        {"turn_history": [{"turn": 1, "matched_indicator_ids": [{"id": "AV-01"}]}]},
     ]
     for patch in corruptions:
         bad = {**base, **patch}
         with pytest.raises(SessionError):
             validate_session_dict(bad, assets=assets)
+
+
+def test_load_session_from_file_handles_utf8_bom(tmp_path: Path) -> None:
+    import json
+
+    assets = load_and_validate_assets()
+    session = create_session(risk_profile="standard", assets=assets)
+    bom_file = tmp_path / "bom_session.json"
+    bom_file.write_bytes(b"\xef\xbb\xbf" + json.dumps(session).encode("utf-8"))
+    reloaded = load_session_from_file(bom_file, assets=assets)
+    assert reloaded["session_id"] == session["session_id"]
 
 
 def test_select_next_probe_triggers_early_stop_with_4_core_tiers_and_high_certainty() -> None:

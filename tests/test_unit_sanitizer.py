@@ -6,8 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from scripts import SessionError, ValidationError
+from scripts import SessionError, ValidationError, get_assets_dir
 from scripts.sanitizer import (
+    atomic_write_bytes,
     make_safe_excerpt,
     normalize_sensitive_terms,
     sanitize_text,
@@ -108,7 +109,10 @@ def test_validate_safe_path_rejects_symlinks_and_relative_symlink_parents(
     victim.write_text("sensitive", encoding="utf-8")
 
     live_link = tmp_path / "live_link.json"
-    live_link.symlink_to(victim)
+    try:
+        live_link.symlink_to(victim)
+    except OSError as exc:
+        pytest.skip(f"Symlink creation unavailable on this host: {exc}")
     with pytest.raises(ValidationError):
         validate_safe_path(live_link, must_exist=True)
 
@@ -132,7 +136,10 @@ def test_secure_purge_file_refuses_symlink_without_touching_target(
     victim = tmp_path / "victim_outside.txt"
     victim.write_text("DO_NOT_DESTROY", encoding="utf-8")
     link = tmp_path / "session_link.json"
-    link.symlink_to(victim)
+    try:
+        link.symlink_to(victim)
+    except OSError as exc:
+        pytest.skip(f"Symlink creation unavailable on this host: {exc}")
 
     with pytest.raises(ValidationError):
         secure_purge_file(link)
@@ -140,3 +147,29 @@ def test_secure_purge_file_refuses_symlink_without_touching_target(
     assert victim.exists()
     assert victim.read_text(encoding="utf-8") == "DO_NOT_DESTROY"
     assert link.is_symlink()
+
+
+def test_atomic_write_bytes_and_get_assets_dir_boundary_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "nested" / "atomic.json"
+    atomic_write_bytes(target, b'{"v": 1}')
+    assert target.read_bytes() == b'{"v": 1}'
+    atomic_write_bytes(target, b'{"v": 2}')
+    assert target.read_bytes() == b'{"v": 2}'
+    assert [p.name for p in target.parent.iterdir()] == ["atomic.json"]
+
+    with pytest.raises(ValidationError):
+        get_assets_dir("bad\x00dir")
+
+    monkeypatch.setattr(
+        Path,
+        "expanduser",
+        lambda self: (_ for _ in ()).throw(RuntimeError("no home")),
+    )
+    with pytest.raises(ValidationError):
+        get_assets_dir("~/custom_assets")
+
+    monkeypatch.setenv("HONEYPOT_SKILL_ASSETS_DIR", "~/env_assets")
+    with pytest.raises(ValidationError):
+        get_assets_dir()

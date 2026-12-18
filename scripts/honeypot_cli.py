@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections import Counter
 from pathlib import Path
@@ -37,7 +38,12 @@ from scripts.interview_engine import (
     save_session_to_file,
 )
 from scripts.report_generator import generate_report
-from scripts.sanitizer import MAX_NARRATIVE_LENGTH, secure_purge_file, validate_safe_path
+from scripts.sanitizer import (
+    MAX_NARRATIVE_LENGTH,
+    secure_purge_file,
+    stage_atomic_write_bytes,
+    validate_safe_path,
+)
 from scripts.taxonomy_engine import (
     LoadedAssets,
     load_and_validate_assets,
@@ -82,7 +88,7 @@ def _read_bounded_narrative(narrative_path: Path) -> str:
     content_len = 0
     pending_ws_len = 0
     try:
-        with narrative_path.open("r", encoding="utf-8") as handle:
+        with narrative_path.open("r", encoding="utf-8-sig") as handle:
             while True:
                 chunk = handle.read(_NARRATIVE_READ_CHUNK_CHARS)
                 if not chunk:
@@ -185,6 +191,8 @@ def _cmd_analyze_turn(args: argparse.Namespace) -> int:
     narrative_text = _load_narrative_from_args(args)
 
     observations = _parse_json_arg(args.observations_json, "--observations-json")
+    if args.observations_json is not None and observations is None:
+        raise ValidationError("--observations-json must be a JSON array, not null.")
     result = process_turn(
         session=session,
         narrative=narrative_text,
@@ -223,6 +231,8 @@ def _cmd_score(args: argparse.Namespace) -> int:
         covered_tiers = session.get("covered_tiers", [])
     elif has_obs:
         obs_raw = _parse_json_arg(args.observations_json, "--observations-json")
+        if obs_raw is None:
+            raise ValidationError("--observations-json must be a JSON array, not null.")
         validated = validate_structured_observations(obs_raw, assets.indicators_by_id)
         indicator_states = {
             item["id"]: {
@@ -271,6 +281,17 @@ def _cmd_generate_report(args: argparse.Namespace) -> int:
         if args.output_json is not None
         else None
     )
+    session_path = (
+        validate_safe_path(args.session_file, must_exist=True)
+        if args.session_file is not None
+        else None
+    )
+    if md_path is not None and json_path is not None and md_path == json_path:
+        raise ValidationError("--output-md and --output-json must not refer to the same file.")
+    if session_path is not None and session_path in (md_path, json_path):
+        raise ValidationError(
+            "Report output paths (--output-md/--output-json) must not collide with --session-file."
+        )
 
     assets = load_and_validate_assets(args.assets_dir)
     session = _load_session_from_args(args, assets=assets)
@@ -279,31 +300,59 @@ def _cmd_generate_report(args: argparse.Namespace) -> int:
     report_bundle = generate_report(
         session=session,
         assets=assets,
-        session_purged=False,
+        session_purged=bool(args.purge_session),
     )
 
-    purged = False
-    purge_details: dict[str, Any] | None = None
-    if args.purge_session:
-        purge_details = secure_purge_file(args.session_file)
-        purged = True
-        report_bundle["report_json"]["opsec_metadata"]["session_purged"] = True
-    elif args.session_file is not None:
-        session["stage"] = "completed"
-        save_session_to_file(session, args.session_file)
-
+    # Stage output files before purging or mutating the session so unwritable output
+    # paths never destroy the session file, and purge failures never publish stale outputs.
+    staged: list[tuple[Path, Path]] = []
     try:
-        if md_path is not None:
-            md_path.parent.mkdir(parents=True, exist_ok=True)
-            md_path.write_text(report_bundle["report_markdown"], encoding="utf-8")
-        if json_path is not None:
-            json_path.parent.mkdir(parents=True, exist_ok=True)
-            json_path.write_text(
-                json.dumps(report_bundle["report_json"], indent=2, allow_nan=False),
-                encoding="utf-8",
-            )
-    except OSError as exc:
-        raise SessionError(f"Failed to write report output file: {exc}") from exc
+        try:
+            if md_path is not None:
+                staged.append(
+                    (
+                        stage_atomic_write_bytes(
+                            md_path, report_bundle["report_markdown"].encode("utf-8")
+                        ),
+                        md_path,
+                    )
+                )
+            if json_path is not None:
+                staged.append(
+                    (
+                        stage_atomic_write_bytes(
+                            json_path,
+                            json.dumps(
+                                report_bundle["report_json"], indent=2, allow_nan=False
+                            ).encode("utf-8"),
+                        ),
+                        json_path,
+                    )
+                )
+        except OSError as exc:
+            raise SessionError(f"Failed to write report output file: {exc}") from exc
+
+        purged = False
+        purge_details: dict[str, Any] | None = None
+        if args.purge_session:
+            purge_details = secure_purge_file(args.session_file)
+            purged = True
+        elif args.session_file is not None:
+            session["stage"] = "completed"
+            save_session_to_file(session, args.session_file)
+
+        try:
+            for tmp_path, dest_path in staged:
+                os.replace(tmp_path, dest_path)
+            staged.clear()
+        except OSError as exc:
+            raise SessionError(f"Failed to finalize report output file: {exc}") from exc
+    finally:
+        for tmp_path, _ in staged:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     emit_json(
         {

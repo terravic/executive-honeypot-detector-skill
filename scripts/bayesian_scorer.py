@@ -91,7 +91,7 @@ def _evaluate_damped_indicators(
         if not isinstance(state, dict):
             raise ValidationError(f"Indicator '{ind_id}' state must be a JSON object.")
         status = state.get("status", "unknown")
-        if status not in VALID_STATUSES:
+        if not isinstance(status, str) or status not in VALID_STATUSES:
             raise ValidationError(f"Indicator '{ind_id}' has invalid status {status!r}.")
         if status == "unknown":
             continue
@@ -156,7 +156,7 @@ def _evaluate_damped_indicators(
                     "stage_mapping": ind.stage_mapping,
                     "severity_weight": ind.severity_weight,
                     "status": item.status,
-                    "confidence": item.confidence,
+                    "confidence": round(item.confidence, 4),
                     "source": item.source,
                     "conflict_flagged": item.conflict_flagged,
                     "damping_rank": rank_idx,
@@ -188,11 +188,7 @@ def compute_indicator_drivers(
     assets: LoadedAssets,
 ) -> list[dict[str, Any]]:
     """Compute full damped log-likelihood attribution across all assessed indicators."""
-    evaluation = _evaluate_damped_indicators(indicator_states, assets)
-    return [
-        {**drv, "confidence": round(drv["confidence"], 4)}
-        for drv in evaluation.drivers
-    ]
+    return _evaluate_damped_indicators(indicator_states, assets).drivers
 
 
 def _build_tier_breakdown(
@@ -255,9 +251,9 @@ def score_indicators(
 ) -> dict[str, Any]:
     """Evaluate assessed indicators through the damped Bayesian Threat Matrix."""
     prior_profiles = assets.taxonomy["prior_profiles"]
-    if risk_profile not in prior_profiles:
+    if not isinstance(risk_profile, str) or risk_profile not in prior_profiles:
         raise ValidationError(
-            f"Unknown risk_profile '{risk_profile}'. "
+            f"Unknown risk_profile {risk_profile!r}. "
             f"Allowed values: {sorted(prior_profiles.keys())}."
         )
 

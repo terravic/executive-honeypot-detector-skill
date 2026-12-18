@@ -60,6 +60,11 @@
       box-sizing: border-box;
     }
 
+    :focus-visible {
+      outline: 2px solid var(--c-teal);
+      outline-offset: 1px;
+    }
+
     html, body {
       margin: 0;
       padding: 0;
@@ -1377,11 +1382,11 @@
           <div class="pane-head">
             <h2 class="pane-title">Interactive Threat Topology &amp; Indicator Map</h2>
             <div class="viewport-toolbar">
-              <button type="button" class="mini-btn active" data-cam="overview">Overview</button>
-              <button type="button" class="mini-btn" data-cam="simplex">Simplex</button>
-              <button type="button" class="mini-btn" data-cam="stages">Stages</button>
-              <button type="button" class="mini-btn active" id="btn-3d-assessed">Assessed Focus</button>
-              <button type="button" class="mini-btn active" id="btn-3d-bridges">Rule Bridges</button>
+              <button type="button" class="mini-btn active" data-cam="overview" aria-pressed="true">Overview</button>
+              <button type="button" class="mini-btn" data-cam="simplex" aria-pressed="false">Simplex</button>
+              <button type="button" class="mini-btn" data-cam="stages" aria-pressed="false">Stages</button>
+              <button type="button" class="mini-btn active" id="btn-3d-assessed" aria-pressed="true">Assessed Focus</button>
+              <button type="button" class="mini-btn active" id="btn-3d-bridges" aria-pressed="true">Rule Bridges</button>
               <span class="pane-meta" id="renderer-mode-label">WebGL</span>
             </div>
           </div>
@@ -1436,8 +1441,8 @@
           <div class="pane-head">
             <h2 class="pane-title">Indicator Log-Likelihood Attribution Matrix</h2>
             <div class="viewport-toolbar">
-              <button type="button" class="mini-btn active" id="btn-hm-assessed">Assessed Only</button>
-              <button type="button" class="mini-btn" id="btn-hm-all">All 32</button>
+              <button type="button" class="mini-btn active" id="btn-hm-assessed" aria-pressed="true">Assessed Only</button>
+              <button type="button" class="mini-btn" id="btn-hm-all" aria-pressed="false">All 32</button>
               <span class="pane-meta">Damping 1/sqrt(m)</span>
             </div>
           </div>
@@ -1480,16 +1485,16 @@
               <span class="state-tag indigo" id="whatif-active-tag" style="display:none">What-If Active</span>
             </div>
             <div class="ledger-controls">
-              <div style="display:inline-flex;gap:4px" id="ledger-status-filters">
-                <button type="button" class="mini-btn active" data-filter="all">All 32</button>
-                <button type="button" class="mini-btn" data-filter="present">Present</button>
-                <button type="button" class="mini-btn" data-filter="absent">Absent</button>
-                <button type="button" class="mini-btn" data-filter="unassessed">Unassessed</button>
+              <div style="display:inline-flex;gap:4px" id="ledger-status-filters" role="group" aria-label="Filter indicators by status">
+                <button type="button" class="mini-btn active" data-filter="all" aria-pressed="true">All 32</button>
+                <button type="button" class="mini-btn" data-filter="present" aria-pressed="false">Present</button>
+                <button type="button" class="mini-btn" data-filter="absent" aria-pressed="false">Absent</button>
+                <button type="button" class="mini-btn" data-filter="unassessed" aria-pressed="false">Unassessed</button>
               </div>
               <select class="mini-btn" id="ledger-tier-filter" aria-label="Filter by diagnostic tier" style="height:26px">
                 <option value="all">All 6 Tiers</option>
               </select>
-              <input type="search" class="ledger-search" id="ledger-search" placeholder="Filter ID, name, stage...">
+              <input type="search" class="ledger-search" id="ledger-search" aria-label="Filter indicators by ID, name, or stage" placeholder="Filter ID, name, stage...">
               <button type="button" class="mini-btn" id="btn-whatif-profile" style="display:none">Profile: standard</button>
               <button type="button" class="mini-btn" id="btn-whatif-reset" style="display:none">Reset Empirical</button>
             </div>
@@ -1499,19 +1504,19 @@
               <table class="data-table" id="ledger-table">
                 <thead>
                   <tr>
-                    <th class="sortable" data-sort="id">ID</th>
-                    <th class="sortable" data-sort="tier">Tier</th>
-                    <th class="sortable" data-sort="stage">Stage</th>
-                    <th class="sortable" data-sort="name">Indicator</th>
-                    <th class="sortable" data-sort="status">Status</th>
+                    <th class="sortable" data-sort="id" tabindex="0" aria-sort="none">ID</th>
+                    <th class="sortable" data-sort="tier" tabindex="0" aria-sort="none">Tier</th>
+                    <th class="sortable" data-sort="stage" tabindex="0" aria-sort="none">Stage</th>
+                    <th class="sortable" data-sort="name" tabindex="0" aria-sort="none">Indicator</th>
+                    <th class="sortable" data-sort="status" tabindex="0" aria-sort="none">Status</th>
                     <th>Source</th>
-                    <th class="num sortable" data-sort="weight">Weight</th>
-                    <th class="num sortable" data-sort="confidence">Conf.</th>
-                    <th class="num sortable" data-sort="damping">Damp.</th>
-                    <th class="num sortable" data-sort="d1">&Delta; T1</th>
-                    <th class="num sortable" data-sort="d2">&Delta; T2</th>
-                    <th class="num sortable" data-sort="d3">&Delta; T3</th>
-                    <th class="num sortable" data-sort="spread">Spread</th>
+                    <th class="num sortable" data-sort="weight" tabindex="0" aria-sort="none">Weight</th>
+                    <th class="num sortable" data-sort="confidence" tabindex="0" aria-sort="none">Conf.</th>
+                    <th class="num sortable" data-sort="damping" tabindex="0" aria-sort="none">Damp.</th>
+                    <th class="num sortable" data-sort="d1" tabindex="0" aria-sort="none">&Delta; T1</th>
+                    <th class="num sortable" data-sort="d2" tabindex="0" aria-sort="none">&Delta; T2</th>
+                    <th class="num sortable" data-sort="d3" tabindex="0" aria-sort="none">&Delta; T3</th>
+                    <th class="num sortable" data-sort="spread" tabindex="0" aria-sort="descending">Spread</th>
                   </tr>
                 </thead>
                 <tbody id="ledger-tbody"></tbody>
@@ -1932,7 +1937,7 @@
 
       for (const [indId, state] of Object.entries(indicatorStates || {})) {
         const ind = compiled.indicatorsById[indId];
-        if (!ind) continue;
+        if (!ind || !state || typeof state !== "object") continue;
         const st = state.status || "unknown";
         if (st !== "present" && st !== "absent") continue;
         const rawConf = state.confidence ?? 0;
@@ -2275,9 +2280,9 @@
       );
       const classId = risk.classification.id;
       const cmBlock = compiled.probes_config.countermeasures[classId];
-      const canaryDomain = session.inferred_canary_domain || "general_operations";
-      const canaryEntry = compiled.probes_config.canary_protocols[canaryDomain]
-        || compiled.probes_config.canary_protocols.general_operations;
+      const rawDomain = session.inferred_canary_domain || "general_operations";
+      const canaryDomain = compiled.probes_config.canary_protocols[rawDomain] ? rawDomain : "general_operations";
+      const canaryEntry = compiled.probes_config.canary_protocols[canaryDomain];
       const canaryRecommended = classId === "tier_3_ci_honeypot" || risk.posteriors.tier_3_ci_honeypot >= 0.25;
 
       return {
@@ -2554,16 +2559,39 @@
       );
 
       const priors = COMPILED.taxonomy.prior_profiles[state.whatIfProfile];
+      const priorScore = roundTo((1.0 - priors.tier_1_benign) * 35.0, 1);
       const traj = (base.trajectory || []).slice();
       if (traj.length > 0) {
         traj[0] = Object.assign({}, traj[0], {
           posteriors: priors,
+          composite_risk_score: priorScore,
           sanitized_excerpt: `Baseline prior profile (${state.whatIfProfile}) in What-If mode.`
         });
-        traj[traj.length - 1] = Object.assign({}, traj[traj.length - 1], {
-          posteriors: report.posteriors,
-          composite_risk_score: report.composite_risk_score
-        });
+        if (traj.length === 1) {
+          traj.push({
+            turn: 1,
+            label: "What-If",
+            timestamp: report.generated_at,
+            sanitized_excerpt: "Simulated sensitivity evaluation in What-If mode.",
+            posteriors: report.posteriors,
+            composite_risk_score: report.composite_risk_score,
+            matched_indicators: Object.values(indStates),
+            triggered_dynamic_rules: rulesTriggered.map((r) => ({
+              rule_id: r.rule_id,
+              vector_label: r.vector_label,
+              next_action: r.next_action
+            })),
+            redactions_applied: 0,
+            redacted_categories: {},
+            probe_asked: null,
+            next_probe: null
+          });
+        } else {
+          traj[traj.length - 1] = Object.assign({}, traj[traj.length - 1], {
+            posteriors: report.posteriors,
+            composite_risk_score: report.composite_risk_score
+          });
+        }
       }
 
       state.whatIfCache = Object.assign({}, base, {
@@ -3741,6 +3769,11 @@
         try { stageWrap.releasePointerCapture(e.pointerId); } catch (_) {}
       });
 
+      stageWrap.addEventListener("pointercancel", (e) => {
+        camera.dragging = false;
+        try { stageWrap.releasePointerCapture(e.pointerId); } catch (_) {}
+      });
+
       stageWrap.addEventListener("pointerleave", () => {
         camera.dragging = false;
         camera.hoverHit = null;
@@ -3762,7 +3795,11 @@
           camera.pitch = preset.pitch;
           camera.distance = preset.distance;
           camera.targetY = preset.targetY;
-          document.querySelectorAll("[data-cam]").forEach((b) => b.classList.toggle("active", b === btn));
+          document.querySelectorAll("[data-cam]").forEach((b) => {
+            const active = b === btn;
+            b.classList.toggle("active", active);
+            b.setAttribute("aria-pressed", active ? "true" : "false");
+          });
           draw3DFrame();
         });
       });
@@ -3770,6 +3807,7 @@
       document.getElementById("btn-3d-assessed").addEventListener("click", (e) => {
         state.show3DAssessedFocus = !state.show3DAssessedFocus;
         e.currentTarget.classList.toggle("active", state.show3DAssessedFocus);
+        e.currentTarget.setAttribute("aria-pressed", state.show3DAssessedFocus ? "true" : "false");
         e.currentTarget.textContent = state.show3DAssessedFocus ? "Assessed Focus" : "All 32 Nodes";
         rebuild3DScene();
       });
@@ -3777,6 +3815,7 @@
       document.getElementById("btn-3d-bridges").addEventListener("click", (e) => {
         state.show3DRuleBridges = !state.show3DRuleBridges;
         e.currentTarget.classList.toggle("active", state.show3DRuleBridges);
+        e.currentTarget.setAttribute("aria-pressed", state.show3DRuleBridges ? "true" : "false");
         rebuild3DScene();
       });
 
@@ -4099,7 +4138,7 @@
           ? '<span class="tone-amber">BLIND</span>'
           : `+${(tb.active_indicators || []).length} / -${(tb.disconfirming_indicators || []).length}`;
 
-        return `<div class="tier-row${isSel ? " selected" : ""}" data-tier-id="${escapeHtml(tb.tier_id)}" title="Click to filter by ${escapeHtml(tb.label)}">`
+        return `<div class="tier-row${isSel ? " selected" : ""}" role="button" tabindex="0" aria-pressed="${isSel ? "true" : "false"}" data-tier-id="${escapeHtml(tb.tier_id)}" title="Click to filter by ${escapeHtml(tb.label)}">`
           + `<span class="tier-name">${escapeHtml(TIER_SHORT[tb.tier_id] || tb.label)}</span>`
           + `<div class="tier-bar-track${tb.covered ? "" : " blind-spot"}"><div class="tier-bar-fill" style="width:${riskIdx}%;background:${fillColor}"></div></div>`
           + `<span class="num">${tb.covered ? riskIdx.toFixed(1) : "--"}</span>`
@@ -4108,12 +4147,19 @@
       }).join("");
 
       container.querySelectorAll(".tier-row").forEach((row) => {
-        row.addEventListener("click", () => {
+        const activate = () => {
           const tid = row.dataset.tierId;
           state.selectedTierId = state.selectedTierId === tid ? null : tid;
           state.ledgerTierFilter = state.selectedTierId || "all";
           document.getElementById("ledger-tier-filter").value = state.ledgerTierFilter;
           renderAll();
+        };
+        row.addEventListener("click", activate);
+        row.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            activate();
+          }
         });
       });
     }
@@ -4150,15 +4196,17 @@
         const d1 = r.log_likelihood_deltas.tier_1_benign;
         const d2 = r.log_likelihood_deltas.tier_2_commercial_fraud;
         const d3 = r.log_likelihood_deltas.tier_3_ci_honeypot;
+        const hasDamp = r.damping_factor != null && Number.isFinite(Number(r.damping_factor));
+        const dampVal = hasDamp ? Number(r.damping_factor) : null;
         return `<tr class="${isSel ? "row-selected" : ""}" data-ind-id="${escapeHtml(r.id)}" style="cursor:pointer">`
           + `<td class="mono" style="font-weight:600">${escapeHtml(r.id)}</td>`
           + `<td class="prose-cell">${escapeHtml(r.name)}</td>`
           + `<td>${stTag}</td>`
-          + `<td class="num">${r.damping_factor !== null ? r.damping_factor.toFixed(2) : "--"}</td>`
-          + `<td class="num"><span class="heat-cell" style="${heatmapStyle(d1)}">${r.damping_factor !== null ? fmtSigned(d1) : "--"}</span></td>`
-          + `<td class="num"><span class="heat-cell" style="${heatmapStyle(d2)}">${r.damping_factor !== null ? fmtSigned(d2) : "--"}</span></td>`
-          + `<td class="num"><span class="heat-cell" style="${heatmapStyle(d3)}">${r.damping_factor !== null ? fmtSigned(d3) : "--"}</span></td>`
-          + `<td class="num">${r.damping_factor !== null ? r.impact_spread.toFixed(2) : "--"}</td>`
+          + `<td class="num">${dampVal !== null ? dampVal.toFixed(2) : "--"}</td>`
+          + `<td class="num"><span class="heat-cell" style="${heatmapStyle(d1)}">${dampVal !== null ? fmtSigned(d1) : "--"}</span></td>`
+          + `<td class="num"><span class="heat-cell" style="${heatmapStyle(d2)}">${dampVal !== null ? fmtSigned(d2) : "--"}</span></td>`
+          + `<td class="num"><span class="heat-cell" style="${heatmapStyle(d3)}">${dampVal !== null ? fmtSigned(d3) : "--"}</span></td>`
+          + `<td class="num">${dampVal !== null ? (Number(r.impact_spread) || 0).toFixed(2) : "--"}</td>`
           + `</tr>`;
       }).join("");
 
@@ -4197,7 +4245,7 @@
           ? `<div style="margin-top:5px;font-size:11px;color:var(--text-secondary)"><span class="mono">Next Probe (${escapeHtml(t.next_probe.probe_id)}):</span> ${escapeHtml(t.next_probe.question)}</div>`
           : "";
 
-        return `<div class="turn-item${isSel ? " turn-active" : ""}" data-turn-idx="${idx}">`
+        return `<div class="turn-item${isSel ? " turn-active" : ""}" role="button" tabindex="0" aria-pressed="${isSel ? "true" : "false"}" data-turn-idx="${idx}">`
           + `<div class="turn-head">`
           + `<span><strong>${escapeHtml(t.label)}</strong>${t.timestamp ? " | " + escapeHtml(t.timestamp) : ""} ${redTag}</span>`
           + `<span class="num">T1 ${(p.tier_1_benign * 100).toFixed(1)}% | T2 ${(p.tier_2_commercial_fraud * 100).toFixed(1)}% | T3 ${(p.tier_3_ci_honeypot * 100).toFixed(1)}%</span>`
@@ -4209,12 +4257,19 @@
       }).join("");
 
       list.querySelectorAll(".turn-item").forEach((el) => {
-        el.addEventListener("click", () => {
+        const activate = () => {
           const idx = Number(el.dataset.turnIdx);
           state.selectedTurnIndex = state.selectedTurnIndex === idx ? null : idx;
           renderTurnLog(ds);
           drawTrajectoryChart();
           rebuild3DScene();
+        };
+        el.addEventListener("click", activate);
+        el.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            activate();
+          }
         });
       });
     }
@@ -4264,6 +4319,12 @@
 
       const col = state.ledgerSortCol;
       const mult = state.ledgerSortDir === "asc" ? 1 : -1;
+      document.querySelectorAll("#ledger-table th.sortable").forEach((th) => {
+        th.setAttribute(
+          "aria-sort",
+          th.dataset.sort === col ? (state.ledgerSortDir === "asc" ? "ascending" : "descending") : "none"
+        );
+      });
       rows.sort((a, b) => {
         const va = a[col];
         const vb = b[col];
@@ -4532,10 +4593,10 @@
         return `<div class="quick-confirm-row">`
           + `<span class="mono" style="font-weight:600">${escapeHtml(ind.id)}</span>`
           + `<span>${escapeHtml(ind.name)}${existing ? ` <span class="mono" style="font-size:10px;color:var(--text-secondary)">(${escapeHtml(cur)})</span>` : ""}</span>`
-          + `<div class="tri-seg" data-qc-id="${escapeHtml(ind.id)}">`
-          + `<button type="button" data-val="unknown" class="sel-unknown">--</button>`
-          + `<button type="button" data-val="present">Obs</button>`
-          + `<button type="button" data-val="absent">Abs</button>`
+          + `<div class="tri-seg" role="group" aria-label="Quick confirm ${escapeHtml(ind.id)}" data-qc-id="${escapeHtml(ind.id)}">`
+          + `<button type="button" data-val="unknown" class="sel-unknown" aria-pressed="true">--</button>`
+          + `<button type="button" data-val="present" aria-pressed="false">Obs</button>`
+          + `<button type="button" data-val="absent" aria-pressed="false">Abs</button>`
           + `</div></div>`;
       }).join("");
 
@@ -4546,7 +4607,9 @@
             const val = btn.dataset.val;
             quickConfirmState[indId] = val;
             seg.querySelectorAll("button").forEach((b) => {
-              b.className = b === btn ? ("sel-" + val) : "";
+              const isSelected = b === btn;
+              b.className = isSelected ? ("sel-" + val) : "";
+              b.setAttribute("aria-pressed", isSelected ? "true" : "false");
             });
           });
         });
@@ -4571,11 +4634,28 @@
         document.getElementById("btn-interview-submit").disabled = false;
         renderQuickConfirmForTier(probe.tier);
       } else {
+        for (const k of Object.keys(quickConfirmState)) delete quickConfirmState[k];
         document.getElementById("interview-probe-id").textContent = "READY_FOR_SYNTHESIS | All Required Dimensions Assessed";
         document.getElementById("interview-probe-question").textContent =
           "Sufficient diagnostic coverage has been reached across core dimensions. Click 'Synthesize Assessment Now' to review your complete Bayesian risk breakdown and defensive guidance, or submit any additional context below.";
         document.getElementById("interview-quick-confirm").innerHTML =
           `<div class="opsec-inline-note" style="padding:10px 0">All adaptive probes completed.</div>`;
+      }
+    }
+
+    function syncTurnZeroSetup() {
+      if (!state.interviewSession || state.interviewSession.turn_count !== 0) return;
+      const rawProfile = document.getElementById("interview-profile-select").value || "standard";
+      const profile = COMPILED.taxonomy.prior_profiles[rawProfile] ? rawProfile : "standard";
+      const terms = document.getElementById("interview-sensitive-terms").value
+        .split(",").map((s) => s.trim()).filter(Boolean);
+      state.interviewSession.risk_profile = profile;
+      state.interviewSession.sensitive_terms = normalizeSensitiveTerms(terms);
+      const priors = COMPILED.taxonomy.prior_profiles[profile];
+      if (state.interviewTrajectory.length > 0) {
+        state.interviewTrajectory[0].posteriors = priors;
+        state.interviewTrajectory[0].composite_risk_score = roundTo((1.0 - priors.tier_1_benign) * 35.0, 1);
+        state.interviewTrajectory[0].sanitized_excerpt = `Baseline prior profile (${profile}) before narrative evidence.`;
       }
     }
 
@@ -4656,16 +4736,7 @@
       }
 
       // Capture setup profile & sensitive terms on Turn 0
-      if (state.interviewSession.turn_count === 0) {
-        const profile = document.getElementById("interview-profile-select").value || "standard";
-        const terms = document.getElementById("interview-sensitive-terms").value
-          .split(",").map((s) => s.trim()).filter(Boolean);
-        state.interviewSession.risk_profile = profile;
-        state.interviewSession.sensitive_terms = normalizeSensitiveTerms(terms);
-        const priors = COMPILED.taxonomy.prior_profiles[profile];
-        state.interviewTrajectory[0].posteriors = priors;
-        state.interviewTrajectory[0].sanitized_excerpt = `Baseline prior profile (${profile}) before narrative evidence.`;
-      }
+      syncTurnZeroSetup();
 
       const narrativePayload = rawText || "Structured tier observations recorded without free-text narrative.";
       const askedProbe = state.interviewCurrentProbe;
@@ -4715,6 +4786,7 @@
 
     function completeInterviewSynthesis() {
       if (!state.interviewSession) return;
+      syncTurnZeroSetup();
       state.interviewSession.stage = "completed";
       upsertLiveInterviewDataset();
       state.interviewOpen = false;
@@ -4740,6 +4812,7 @@
     }
 
     function purgeVolatileSession() {
+      for (const k of Object.keys(quickConfirmState)) delete quickConfirmState[k];
       state.interviewOpen = false;
       state.interviewLivePreview = false;
       state.interviewSession = null;
@@ -4768,30 +4841,117 @@
     /* =========================================================================
        8. LOCAL JSON IMPORT / EXPORT & NON-BLOCKING SSE LIVE UPDATE API
        ========================================================================= */
+    function isPlainObject(val) {
+      return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+    }
+
+    function isFiniteInRange(val, low, high) {
+      return typeof val === "number" && Number.isFinite(val) && val >= low && val <= high;
+    }
+
+    function isNonNegInt(val) {
+      return typeof val === "number" && Number.isInteger(val) && val >= 0;
+    }
+
+    function isValidImportedSession(payload) {
+      if (!isPlainObject(payload)) return false;
+      if (typeof payload.session_id !== "string" || !payload.session_id.trim()) return false;
+      if (!isPlainObject(payload.indicators) || !Array.isArray(payload.asked_probe_ids)) return false;
+      if (payload.covered_tiers !== undefined && !Array.isArray(payload.covered_tiers)) return false;
+      if (payload.turn_history !== undefined && !Array.isArray(payload.turn_history)) return false;
+      if (payload.sensitive_terms !== undefined && !Array.isArray(payload.sensitive_terms)) return false;
+      if (payload.dynamic_rules_triggered !== undefined && !Array.isArray(payload.dynamic_rules_triggered)) return false;
+      for (const rec of Object.values(payload.indicators)) {
+        if (!isPlainObject(rec)) return false;
+        if (rec.status !== "present" && rec.status !== "absent" && rec.status !== "unknown") return false;
+        if (rec.confidence !== undefined && !isFiniteInRange(rec.confidence, 0, 1)) return false;
+      }
+      return true;
+    }
+
+    function isValidImportedReport(payload) {
+      if (!isPlainObject(payload)) return false;
+      if (!isPlainObject(payload.classification) || !HYPOTHESIS_IDS.includes(payload.classification.id)) return false;
+      if (typeof payload.classification.label !== "string" || typeof payload.classification.posture_summary !== "string") return false;
+      if (!isPlainObject(payload.posteriors)) return false;
+      for (const h of HYPOTHESIS_IDS) {
+        if (!isFiniteInRange(payload.posteriors[h], 0, 1)) return false;
+      }
+      if (!isFiniteInRange(payload.composite_risk_score, 0, 100)) return false;
+      if (!isPlainObject(payload.confidence)) return false;
+      if (typeof payload.confidence.level !== "string" || !["low", "moderate", "high"].includes(payload.confidence.level)) return false;
+      if (typeof payload.confidence.insufficient_data !== "boolean") return false;
+      if (!isNonNegInt(payload.confidence.core_tiers_covered) || !isNonNegInt(payload.confidence.core_tiers_total)) return false;
+      if (!isFiniteInRange(payload.confidence.coverage_percent, 0, 100)) return false;
+      if (!isPlainObject(payload.indicators_summary)) return false;
+      for (const k of ["total_catalog_indicators", "present_count", "absent_count", "unassessed_count"]) {
+        if (!isNonNegInt(payload.indicators_summary[k])) return false;
+      }
+      if (!Array.isArray(payload.tier_breakdown)) return false;
+      for (const tb of payload.tier_breakdown) {
+        if (!isPlainObject(tb) || typeof tb.tier_id !== "string" || typeof tb.label !== "string") return false;
+        if (typeof tb.covered !== "boolean" || !isFiniteInRange(tb.risk_index, 0, 100)) return false;
+        if (!Array.isArray(tb.active_indicators) || !Array.isArray(tb.disconfirming_indicators)) return false;
+      }
+      if (!isPlainObject(payload.canary_protocol) || typeof payload.canary_protocol.recommended !== "boolean") return false;
+      for (const k of ["domain_key", "domain_label", "script", "observation_criteria", "safety_guardrail"]) {
+        if (typeof payload.canary_protocol[k] !== "string") return false;
+      }
+      if (!isPlainObject(payload.opsec_metadata)) return false;
+      if (!isNonNegInt(payload.opsec_metadata.redaction_count) || !isNonNegInt(payload.opsec_metadata.turn_count)) return false;
+      if (typeof payload.opsec_metadata.session_purged !== "boolean") return false;
+      return true;
+    }
+
     function buildImportedSessionDataset(payload, filename) {
       const profile = COMPILED.taxonomy.prior_profiles[payload.risk_profile] ? payload.risk_profile : "standard";
-      const rep = buildReportFromSession(Object.assign({}, payload, { risk_profile: profile }), COMPILED, false);
+      const sensitiveTerms = normalizeSensitiveTerms(payload.sensitive_terms || []);
+      const scrubbedIndicators = {};
+      for (const [k, rec] of Object.entries(payload.indicators || {})) {
+        const cleanRec = Object.assign({}, rec);
+        if (typeof cleanRec.evidence_excerpt === "string") {
+          cleanRec.evidence_excerpt = sanitizeText(cleanRec.evidence_excerpt, sensitiveTerms).sanitized_text;
+        }
+        scrubbedIndicators[k] = cleanRec;
+      }
+      const cleanSession = Object.assign({}, payload, {
+        risk_profile: profile,
+        sensitive_terms: sensitiveTerms,
+        indicators: scrubbedIndicators
+      });
+      const rep = buildReportFromSession(cleanSession, COMPILED, false);
       const priors = COMPILED.taxonomy.prior_profiles[profile];
       const traj = [
         makePriorTrajectoryEntry(profile, priors, payload.created_at, null, `Baseline prior profile (${profile}).`)
       ];
       const cumInds = {};
       const cumTiers = new Set();
+      const dynamicRules = COMPILED.probes_config.dynamic_followup_rules || [];
       for (const th of payload.turn_history || []) {
+        if (!isPlainObject(th)) continue;
         const matched = [];
-        for (const mid of th.matched_indicator_ids || []) {
-          const rec = payload.indicators[mid];
-          if (!rec) continue;
+        const turnPresent = new Set();
+        for (const mid of Array.isArray(th.matched_indicator_ids) ? th.matched_indicator_ids : []) {
+          const rec = scrubbedIndicators[mid];
+          const indMeta = COMPILED.indicatorsById[mid];
+          if (!rec || !indMeta) continue;
+          const recTier = indMeta.tier;
           cumInds[mid] = rec;
-          cumTiers.add(rec.tier);
-          matched.push(rec);
+          if (rec.status === "present" || rec.status === "absent") cumTiers.add(recTier);
+          if (rec.status === "present") turnPresent.add(mid);
+          matched.push(Object.assign({}, rec, { id: rec.id || mid, tier: recTier }));
         }
         const snap = scoreIndicators(cumInds, COMPILED, profile, Array.from(cumTiers));
+        const triggered = dynamicRules
+          .filter((r) => (r.trigger_indicators || []).some((tid) => turnPresent.has(tid)))
+          .map((r) => ({ rule_id: r.rule_id, vector_label: r.vector_label, next_action: r.next_action }));
+        const turnNum = isNonNegInt(th.turn) ? th.turn : traj.length;
+        const safeExcerpt = sanitizeText(String(th.sanitized_excerpt || ""), sensitiveTerms).sanitized_text;
         traj.push({
-          turn: th.turn, label: "Turn " + th.turn, timestamp: th.timestamp,
-          sanitized_excerpt: th.sanitized_excerpt, posteriors: snap.posteriors,
+          turn: turnNum, label: "Turn " + turnNum, timestamp: th.timestamp ?? null,
+          sanitized_excerpt: safeExcerpt, posteriors: snap.posteriors,
           composite_risk_score: snap.composite_risk_score, matched_indicators: matched,
-          triggered_dynamic_rules: [], redactions_applied: th.redactions_in_turn || 0,
+          triggered_dynamic_rules: triggered, redactions_applied: isNonNegInt(th.redactions_in_turn) ? th.redactions_in_turn : 0,
           redacted_categories: {}, probe_asked: null, next_probe: null
         });
       }
@@ -4806,7 +4966,7 @@
         priors: priors,
         report: rep,
         all_drivers: rep.all_drivers,
-        indicator_states: payload.indicators,
+        indicator_states: scrubbedIndicators,
         trajectory: traj,
         dynamic_rules_triggered: (payload.dynamic_rules_triggered || []).map((id) => COMPILED.rulesById[id]).filter(Boolean),
         covered_tiers: payload.covered_tiers || [],
@@ -4871,21 +5031,28 @@
     }
 
     function importLocalJsonObject(payload, filename) {
-      if (payload && payload.datasets && Array.isArray(payload.datasets) && payload.datasets.length) {
-        window.updateDashboardData(payload);
-        showNotice(`Loaded full dashboard bundle (${payload.datasets.length} datasets) from ${filename}.`, "info");
+      if (isPlainObject(payload) && Array.isArray(payload.datasets) && payload.datasets.length) {
+        const validDatasets = payload.datasets.filter(
+          (d) => isPlainObject(d) && typeof d.id === "string" && d.id && isValidImportedReport(d.report)
+        );
+        if (!validDatasets.length) {
+          showNotice("Dashboard bundle contains no valid diagnostic datasets.", "warn");
+          return;
+        }
+        window.updateDashboardData(Object.assign({}, payload, { datasets: validDatasets }));
+        showNotice(`Loaded full dashboard bundle (${validDatasets.length} datasets) from ${filename}.`, "info");
         return;
       }
 
       let ds = null;
-      if (payload && payload.session_id && payload.indicators && payload.asked_probe_ids) {
+      if (isValidImportedSession(payload)) {
         ds = buildImportedSessionDataset(payload, filename);
-      } else if (payload && payload.posteriors && payload.tier_breakdown && payload.classification) {
+      } else if (isValidImportedReport(payload)) {
         ds = buildImportedReportDataset(payload, filename);
       }
 
       if (!ds) {
-        showNotice("Unrecognized JSON file. Expected honeypot_cli.py session JSON, report JSON, or dashboard bundle.", "warn");
+        showNotice("Unrecognized or incomplete JSON file. Expected valid honeypot_cli.py session JSON, report JSON, or dashboard bundle.", "warn");
         return;
       }
 
@@ -4900,23 +5067,31 @@
 
     // Dynamic state update API preserving scroll position, camera orientation, and active controls
     window.updateDashboardData = function (payload) {
-      if (!payload || typeof payload !== "object") return;
+      if (!isPlainObject(payload)) return;
       const scrollX = window.scrollX;
       const scrollY = window.scrollY;
 
-      if (payload.catalog) {
+      if (payload.catalog && isPlainObject(payload.catalog.taxonomy) && isPlainObject(payload.catalog.probes_config)) {
         BUNDLE.catalog = payload.catalog;
         COMPILED = compileCatalog(BUNDLE.catalog);
       }
       if (Array.isArray(payload.datasets) && payload.datasets.length) {
+        const validDatasets = payload.datasets.filter(
+          (d) => isPlainObject(d) && typeof d.id === "string" && d.id && isPlainObject(d.report)
+        );
+        if (!validDatasets.length) return;
         const liveOnes = state.datasets.filter((d) => d.source_type === "browser_interview");
-        state.datasets = liveOnes.concat(payload.datasets);
+        state.datasets = liveOnes.concat(validDatasets);
         if (!state.datasets.some((d) => d.id === state.activeDatasetId)) {
-          state.activeDatasetId = payload.default_dataset_id || state.datasets[0].id;
+          state.activeDatasetId = (typeof payload.default_dataset_id === "string" && state.datasets.some((d) => d.id === payload.default_dataset_id))
+            ? payload.default_dataset_id
+            : state.datasets[0].id;
         }
         invalidateWhatIfCache();
-      } else if (payload.id && payload.report) {
+      } else if (typeof payload.id === "string" && payload.id && isPlainObject(payload.report)) {
         upsertDataset(payload, false);
+      } else {
+        return;
       }
 
       renderAll();
@@ -4998,6 +5173,14 @@
         renderAll();
       });
 
+      document.getElementById("interview-profile-select").addEventListener("change", () => {
+        if (state.interviewSession && state.interviewSession.turn_count === 0) {
+          syncTurnZeroSetup();
+          upsertLiveInterviewDataset();
+          renderAll();
+        }
+      });
+
       document.getElementById("btn-load-json").addEventListener("click", () => {
         document.getElementById("file-json-input").click();
       });
@@ -5007,10 +5190,15 @@
         const reader = new FileReader();
         reader.onload = () => {
           try {
-            importLocalJsonObject(JSON.parse(String(reader.result)), file.name);
+            const rawText = String(reader.result || "").replace(/^\uFEFF/, "");
+            importLocalJsonObject(JSON.parse(rawText), file.name);
           } catch (_) {
             showNotice("Invalid JSON file selected.", "warn");
           }
+          e.target.value = "";
+        };
+        reader.onerror = () => {
+          showNotice("Unable to read selected JSON file.", "warn");
           e.target.value = "";
         };
         reader.readAsText(file);
@@ -5021,32 +5209,43 @@
         const payload = JSON.stringify(ds.report, null, 2);
         const blob = new Blob([payload], { type: "application/json" });
         const url = URL.createObjectURL(blob);
+        const safeId = String(ds.report.session_id || "diagnostic").replace(/[^A-Za-z0-9._-]/g, "_");
         const a = document.createElement("a");
         a.href = url;
-        a.download = `${ds.report.session_id || "diagnostic"}_report.json`;
+        a.download = `${safeId}_report.json`;
         document.body.appendChild(a);
         a.click();
         a.remove();
-        URL.revokeObjectURL(url);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
       });
 
       document.getElementById("btn-hm-assessed").addEventListener("click", (e) => {
         state.heatmapAll = false;
         e.currentTarget.classList.add("active");
-        document.getElementById("btn-hm-all").classList.remove("active");
+        e.currentTarget.setAttribute("aria-pressed", "true");
+        const allBtn = document.getElementById("btn-hm-all");
+        allBtn.classList.remove("active");
+        allBtn.setAttribute("aria-pressed", "false");
         renderHeatmap(getActiveDataset());
       });
       document.getElementById("btn-hm-all").addEventListener("click", (e) => {
         state.heatmapAll = true;
         e.currentTarget.classList.add("active");
-        document.getElementById("btn-hm-assessed").classList.remove("active");
+        e.currentTarget.setAttribute("aria-pressed", "true");
+        const assBtn = document.getElementById("btn-hm-assessed");
+        assBtn.classList.remove("active");
+        assBtn.setAttribute("aria-pressed", "false");
         renderHeatmap(getActiveDataset());
       });
 
       document.querySelectorAll("#ledger-status-filters [data-filter]").forEach((btn) => {
         btn.addEventListener("click", () => {
           state.ledgerStatusFilter = btn.dataset.filter;
-          document.querySelectorAll("#ledger-status-filters [data-filter]").forEach((b) => b.classList.toggle("active", b === btn));
+          document.querySelectorAll("#ledger-status-filters [data-filter]").forEach((b) => {
+            const active = b === btn;
+            b.classList.toggle("active", active);
+            b.setAttribute("aria-pressed", active ? "true" : "false");
+          });
           renderLedger(getActiveDataset());
         });
       });
@@ -5063,7 +5262,7 @@
       });
 
       document.querySelectorAll("#ledger-table th.sortable").forEach((th) => {
-        th.addEventListener("click", () => {
+        const activateSort = () => {
           const col = th.dataset.sort;
           if (state.ledgerSortCol === col) {
             state.ledgerSortDir = state.ledgerSortDir === "asc" ? "desc" : "asc";
@@ -5072,6 +5271,13 @@
             state.ledgerSortDir = (col === "id" || col === "tier" || col === "stage" || col === "name") ? "asc" : "desc";
           }
           renderLedger(getActiveDataset());
+        };
+        th.addEventListener("click", activateSort);
+        th.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            activateSort();
+          }
         });
       });
 
