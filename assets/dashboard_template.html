@@ -1561,9 +1561,12 @@
     const HYPOTHESIS_IDS = ["tier_1_benign", "tier_2_commercial_fraud", "tier_3_ci_honeypot"];
     const EPSILON = 1e-9;
 
+    const URL_PATTERN = /https?:\/\/[^\s<>"']+/gi;
+    const SENSITIVE_URL_PARAM_PATTERN = /(?:token|key|secret|auth|session|sig)=[^\s<>"']+/i;
+    const EMAIL_LOCAL_CHAR_RE = /^[A-Za-z0-9._%+-]$/;
+    const EMAIL_DOMAIN_STICKY_RE = /[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/iy;
+
     const REDACTION_RULES = [
-      ["[REDACTED_URL]", /https?:\/\/[^\s<>"']+(?:token|key|secret|auth|session|sig)=[^\s<>"']+/gi],
-      ["[REDACTED_EMAIL]", /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/gi],
       ["[REDACTED_SSN]", /\b\d{3}-\d{2}-\d{4}\b/g],
       ["[REDACTED_CARD]", /\b(?:\d{4}[-\s]?){3}\d{4}\b/g],
       ["[REDACTED_IP]", /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g],
@@ -1633,6 +1636,44 @@
       return cleaned;
     }
 
+    function redactEmails(text) {
+      const parts = [];
+      let cursor = 0;
+      let searchPos = 0;
+      let count = 0;
+
+      while (true) {
+        const atPos = text.indexOf("@", searchPos);
+        if (atPos === -1) break;
+
+        let start = atPos;
+        while (start > cursor && EMAIL_LOCAL_CHAR_RE.test(text[start - 1])) {
+          start -= 1;
+        }
+        if (start === atPos) {
+          searchPos = atPos + 1;
+          continue;
+        }
+
+        EMAIL_DOMAIN_STICKY_RE.lastIndex = atPos + 1;
+        const domainMatch = EMAIL_DOMAIN_STICKY_RE.exec(text);
+        if (!domainMatch) {
+          searchPos = atPos + 1;
+          continue;
+        }
+
+        const end = atPos + 1 + domainMatch[0].length;
+        parts.push(text.slice(cursor, start), "[REDACTED_EMAIL]");
+        cursor = end;
+        searchPos = end;
+        count += 1;
+      }
+
+      if (count === 0) return [text, 0];
+      parts.push(text.slice(cursor));
+      return [parts.join(""), count];
+    }
+
     function sanitizeText(text, sensitiveTerms) {
       let current = String(text || "");
       let totalCount = 0;
@@ -1643,6 +1684,21 @@
           categories[token] = (categories[token] || 0) + count;
         }
       };
+
+      let urlCount = 0;
+      current = current.replace(URL_PATTERN, (url) => {
+        const schemeEnd = url.indexOf("://") + 3;
+        if (SENSITIVE_URL_PARAM_PATTERN.test(url.slice(schemeEnd))) {
+          urlCount += 1;
+          return "[REDACTED_URL]";
+        }
+        return url;
+      });
+      recordRedactions("[REDACTED_URL]", urlCount);
+
+      const [afterEmails, emailCount] = redactEmails(current);
+      current = afterEmails;
+      recordRedactions("[REDACTED_EMAIL]", emailCount);
 
       for (const [token, pattern] of REDACTION_RULES) {
         let count = 0;

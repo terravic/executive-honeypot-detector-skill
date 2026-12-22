@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from scripts import TaxonomyError, ValidationError
+from scripts.sanitizer import MAX_NARRATIVE_LENGTH
 from scripts.taxonomy_engine import (
     EXPECTED_INDICATOR_COUNT,
     extract_indicators,
@@ -228,3 +229,48 @@ def test_extract_indicators_redos_latency_and_bounded_patterns() -> None:
     extract_indicators(adversarial_20k, assets)
     elapsed = time.perf_counter() - t0
     assert elapsed < 0.35, f"20KB repeated-keyword extraction took {elapsed:.3f}s"
+
+
+def test_validate_structured_observations_rejects_null_bytes_and_oversized_evidence() -> None:
+    assets = load_and_validate_assets()
+    with pytest.raises(ValidationError):
+        validate_structured_observations(
+            [{"id": "AV-01", "status": "present", "confidence": 0.9, "evidence": "bad\x00ev"}],
+            assets.indicators_by_id,
+        )
+    with pytest.raises(ValidationError):
+        validate_structured_observations(
+            [
+                {
+                    "id": "AV-01",
+                    "status": "present",
+                    "confidence": 0.9,
+                    "evidence": "x" * (MAX_NARRATIVE_LENGTH + 1),
+                }
+            ],
+            assets.indicators_by_id,
+        )
+
+
+def test_indicator_id_errors_distinguish_missing_from_duplicate(tmp_path: Path) -> None:
+    assets = load_and_validate_assets()
+
+    def _write(subdir: str, tax: dict) -> Path:
+        d = tmp_path / subdir
+        d.mkdir()
+        (d / "indicators_taxonomy.json").write_text(json.dumps(tax), encoding="utf-8")
+        (d / "probes_and_countermeasures.json").write_text(
+            json.dumps(assets.probes_config), encoding="utf-8"
+        )
+        (d / "report_template.md").write_text(assets.report_template, encoding="utf-8")
+        return d
+
+    missing_id_tax = json.loads(json.dumps(assets.taxonomy))
+    missing_id_tax["indicators"][0]["id"] = ""
+    with pytest.raises(TaxonomyError, match="Missing or invalid indicator id"):
+        load_and_validate_assets(_write("missing_id", missing_id_tax))
+
+    dup_id_tax = json.loads(json.dumps(assets.taxonomy))
+    dup_id_tax["indicators"][1]["id"] = dup_id_tax["indicators"][0]["id"]
+    with pytest.raises(TaxonomyError, match="Duplicate indicator id"):
+        load_and_validate_assets(_write("dup_id", dup_id_tax))

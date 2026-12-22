@@ -21,6 +21,7 @@ from scripts.sanitizer import (
     atomic_write_bytes,
     make_safe_excerpt,
     normalize_sensitive_terms,
+    read_bounded_regular_text,
     sanitize_text,
     validate_narrative,
     validate_safe_path,
@@ -253,7 +254,7 @@ def load_session_from_file(
     """Load and validate an ephemeral session JSON file."""
     target = validate_safe_path(path, must_exist=True)
     try:
-        raw = json.loads(target.read_text(encoding="utf-8-sig"))
+        raw = json.loads(read_bounded_regular_text(target))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SessionError(f"Failed to read or parse session file ({target}): {exc}") from exc
     return validate_session_dict(raw, assets=assets)
@@ -320,13 +321,10 @@ def select_next_probe(
         probes_map[p_id]["tier"] for p_id in asked if p_id in probes_map
     )
 
-    ordered_tiers = sorted(
-        assets.tiers_by_id.values(), key=lambda t: int(t.get("priority", 99))
-    )
-    uncovered_core_tiers = [
-        t for t in ordered_tiers if t.get("core_ci_tier") and t["id"] not in covered
+    uncovered_all_tiers = [
+        t for t in assets.tiers_by_id.values() if t["id"] not in covered
     ]
-    uncovered_all_tiers = [t for t in ordered_tiers if t["id"] not in covered]
+    has_uncovered_core = any(t.get("core_ci_tier") for t in uncovered_all_tiers)
 
     pending = [
         p_id
@@ -359,7 +357,7 @@ def select_next_probe(
         p_meta = probes_map[p_id]
         p_tier = p_meta["tier"]
         if (
-            uncovered_core_tiers
+            has_uncovered_core
             and asked_per_tier[p_tier] >= _MAX_PROBES_PER_TIER_WITH_UNCOVERED_CORE
         ):
             # Defer secondary probes inside an already probed tier until core breadth is covered.

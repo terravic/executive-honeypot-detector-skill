@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from scripts import build_dashboard
+from scripts.sanitizer import MAX_JSON_FILE_BYTES, sanitize_text
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BUILDER_CLI = PROJECT_ROOT / "scripts" / "build_dashboard.py"
@@ -481,6 +482,107 @@ def test_build_dashboard_report_json_validation_and_theme_resilience(
             scenarios_path=bad_sc,
         )
 
+    # Empty string, traversal, null-byte, and symlink scenarios_path must fail closed.
+    for unsafe_path in ("", "../outside_scenarios.json", "bad\x00scenarios.json"):
+        with pytest.raises(build_dashboard.ValidationError):
+            build_dashboard.build_dashboard_bundle(
+                include_reference_scenarios=True,
+                scenarios_path=unsafe_path,
+            )
+
+    sc_link = tmp_path / "scenarios_link.json"
+    try:
+        sc_link.symlink_to(FIXTURES_PATH)
+    except OSError:
+        sc_link = None
+    if sc_link is not None:
+        with pytest.raises(build_dashboard.ValidationError):
+            build_dashboard.build_dashboard_bundle(
+                include_reference_scenarios=True,
+                scenarios_path=sc_link,
+            )
+
+    # Bare-string sensitive_terms and malformed turns/observations must raise ValidationError.
+    for idx, bad_payload in enumerate(
+        (
+            {
+                "scenarios": [
+                    {
+                        "id": "sc_str_terms",
+                        "label": "Bad Sensitive Terms",
+                        "sensitive_terms": "Apex Corp",
+                        "turns": [{"narrative": "Met at an overseas conference."}],
+                    }
+                ]
+            },
+            {
+                "scenarios": [
+                    {
+                        "id": "sc_bad_turns",
+                        "label": "Non-list Turns",
+                        "turns": "not-a-list",
+                    }
+                ]
+            },
+            {
+                "scenarios": [
+                    {
+                        "id": "sc_missing_narr",
+                        "label": "Missing Narrative",
+                        "turns": [{"observations": []}],
+                    }
+                ]
+            },
+            {
+                "scenarios": [
+                    {
+                        "id": "sc_bad_obs_dict",
+                        "label": "Falsy Dict Observations",
+                        "turns": [{"narrative": "Met abroad.", "observations": {}}],
+                    }
+                ]
+            },
+            {
+                "scenarios": [
+                    {
+                        "id": "sc_bad_obs_false",
+                        "label": "Falsy Bool Observations",
+                        "turns": [{"narrative": "Met abroad.", "observations": False}],
+                    }
+                ]
+            },
+        )
+    ):
+        sc_file = tmp_path / f"malformed_sc_{idx}.json"
+        sc_file.write_text(json.dumps(bad_payload), encoding="utf-8")
+        with pytest.raises(build_dashboard.ValidationError):
+            build_dashboard.build_dashboard_bundle(
+                include_reference_scenarios=True,
+                scenarios_path=sc_file,
+            )
+
+    # Oversized scenarios file and FIFOs must be rejected without exhausting RAM or hanging.
+    oversized_sc = tmp_path / "oversized_scenarios.json"
+    oversized_sc.write_bytes(b" " * (MAX_JSON_FILE_BYTES + 1))
+    with pytest.raises(build_dashboard.ValidationError):
+        build_dashboard.build_dashboard_bundle(
+            include_reference_scenarios=True,
+            scenarios_path=oversized_sc,
+        )
+
+    if hasattr(os, "mkfifo"):
+        sc_fifo = tmp_path / "scenarios.fifo"
+        try:
+            os.mkfifo(sc_fifo)
+        except OSError:
+            sc_fifo = None
+        if sc_fifo is not None:
+            with pytest.raises(build_dashboard.ValidationError):
+                build_dashboard.build_dashboard_bundle(
+                    include_reference_scenarios=True,
+                    scenarios_path=sc_fifo,
+                )
+
     # UTF-8 BOM report JSON must load cleanly; unhashable confidence.level must fail closed.
     sample_rep = json.loads(
         (PROJECT_ROOT / "examples" / "sample_report.json").read_text(encoding="utf-8")
@@ -576,7 +678,36 @@ const customRep = window.HoneypotEngine.buildReportFromSession(customDomainSess,
 if (customRep.canary_protocol.domain_key !== "general_operations") {{
   throw new Error("JS canary domain_key not normalized: " + customRep.canary_protocol.domain_key);
 }}
-process.stdout.write("OK");
+
+// 6. Linear-time URL/email sanitization and exact edge-case parity with Python.
+const t0 = Date.now();
+const advEmail = window.HoneypotEngine.sanitizeText("a.".repeat(10000), []);
+const advAtEmail = window.HoneypotEngine.sanitizeText("a@" + "a.".repeat(5000), []);
+const advUrl = window.HoneypotEngine.sanitizeText("http://".repeat(5000), []);
+const elapsedMs = Date.now() - t0;
+if (advEmail.redaction_count !== 0 || advAtEmail.redaction_count !== 0 || advUrl.redaction_count !== 0) {{
+  throw new Error("Adversarial inputs unexpectedly triggered redactions");
+}}
+if (elapsedMs >= 250) {{
+  throw new Error("JS adversarial URL/email sanitization too slow: " + elapsedMs + "ms");
+}}
+const edgePayload = [
+  "Docs https://example.invalid/docs",
+  "direct https://token=SYNTHETIC999",
+  "auth https://portal.example.invalid/a?token=SECRET",
+  "mail +alias@example.invalid ...exec@example.invalid \\u00fcexec@example.invalid",
+  "alice@example.invalid-bob@example.invalid",
+  "alice@example.invalid+bob@example.invalid",
+  "alice@example.invalid.a@example.invalid",
+  "https://example.invalid/share?to=alice@example.invalid%20bob@example.invalid"
+].join(" ");
+const edgeRes = window.HoneypotEngine.sanitizeText(edgePayload, []);
+process.stdout.write(JSON.stringify({{
+  ok: true,
+  edge_text: edgeRes.sanitized_text,
+  edge_count: edgeRes.redaction_count,
+  edge_categories: edgeRes.redacted_categories
+}}));
 """,
         encoding="utf-8",
     )
@@ -588,4 +719,24 @@ process.stdout.write("OK");
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    assert proc.stdout == "OK"
+    js_out = json.loads(proc.stdout)
+    assert js_out["ok"] is True
+
+    edge_payload = " ".join(
+        [
+            "Docs https://example.invalid/docs",
+            "direct https://token=SYNTHETIC999",
+            "auth https://portal.example.invalid/a?token=SECRET",
+            "mail +alias@example.invalid ...exec@example.invalid \u00fcexec@example.invalid",
+            "alice@example.invalid-bob@example.invalid",
+            "alice@example.invalid+bob@example.invalid",
+            "alice@example.invalid.a@example.invalid",
+            "https://example.invalid/share?to=alice@example.invalid%20bob@example.invalid",
+        ]
+    )
+    py_edge = sanitize_text(edge_payload)
+    assert js_out["edge_text"] == py_edge.sanitized_text
+    assert js_out["edge_count"] == py_edge.redaction_count
+    assert js_out["edge_categories"] == py_edge.redacted_categories
+    for leaked in ("alice@example.invalid", "bob@example.invalid", "a@example.invalid"):
+        assert leaked not in js_out["edge_text"]

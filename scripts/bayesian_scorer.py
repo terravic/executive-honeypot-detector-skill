@@ -35,7 +35,7 @@ class _AssessedIndicator:
     confidence: float
     source: str
     conflict_flagged: bool
-    effective_likelihoods: dict[str, float]
+    log_likelihoods: dict[str, float]
 
 
 @dataclass(frozen=True)
@@ -69,69 +69,53 @@ def _log_sum_exp(log_values: dict[str, float]) -> dict[str, float]:
     return {k: exps[k] / total for k in HYPOTHESIS_IDS}
 
 
-def _evaluate_damped_indicators(
-    indicator_states: dict[str, dict[str, Any]],
+def _parse_assessed_indicator(
+    ind_id: str,
+    state: Any,
     assets: LoadedAssets,
-) -> _DampedEvaluation:
-    """Validate assessed indicators once and compute damped log-likelihood attribution."""
-    if not isinstance(indicator_states, dict):
-        raise ValidationError("indicator_states must be a JSON object.")
-
-    assessed_by_tier: dict[str, list[_AssessedIndicator]] = defaultdict(list)
-    tier_active_weights: dict[str, float] = defaultdict(float)
-    tier_present_lists: dict[str, list[str]] = defaultdict(list)
-    tier_absent_lists: dict[str, list[str]] = defaultdict(list)
-    present_count = 0
-    absent_count = 0
-
-    for ind_id, state in indicator_states.items():
-        ind = assets.indicators_by_id.get(ind_id)
-        if ind is None:
-            continue
-        if not isinstance(state, dict):
-            raise ValidationError(f"Indicator '{ind_id}' state must be a JSON object.")
-        status = state.get("status", "unknown")
-        if not isinstance(status, str) or status not in VALID_STATUSES:
-            raise ValidationError(f"Indicator '{ind_id}' has invalid status {status!r}.")
-        if status == "unknown":
-            continue
-        raw_conf = state.get("confidence", 0.0)
-        if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
-            raise ValidationError(f"Indicator '{ind_id}' confidence must be numeric.")
-        confidence = float(raw_conf)
-        if not math.isfinite(confidence) or confidence < 0.0 or confidence > 1.0:
-            raise ValidationError(
-                f"Indicator '{ind_id}' confidence={confidence} must be in [0.0, 1.0]."
-            )
-        if confidence == 0.0:
-            continue
-
-        if status == "present":
-            present_count += 1
-            tier_active_weights[ind.tier] += ind.severity_weight * confidence
-            tier_present_lists[ind.tier].append(ind.id)
-        else:
-            absent_count += 1
-            tier_absent_lists[ind.tier].append(ind.id)
-
-        eff_likes = {
-            h: _effective_likelihood(ind.likelihoods[h], status, confidence)
-            for h in HYPOTHESIS_IDS
-        }
-        # Strength score ensures deterministic descending ordering before damping.
-        log_vals = [math.log(v) for v in eff_likes.values()]
-        assessed_by_tier[ind.tier].append(
-            _AssessedIndicator(
-                max_log_spread=max(log_vals) - min(log_vals),
-                indicator=ind,
-                status=status,
-                confidence=confidence,
-                source=str(state.get("source", "structured")),
-                conflict_flagged=bool(state.get("conflict_flagged", False)),
-                effective_likelihoods=eff_likes,
-            )
+) -> _AssessedIndicator | None:
+    """Validate one indicator state entry and precompute its log-likelihoods."""
+    ind = assets.indicators_by_id.get(ind_id)
+    if ind is None:
+        return None
+    if not isinstance(state, dict):
+        raise ValidationError(f"Indicator '{ind_id}' state must be a JSON object.")
+    status = state.get("status", "unknown")
+    if not isinstance(status, str) or status not in VALID_STATUSES:
+        raise ValidationError(f"Indicator '{ind_id}' has invalid status {status!r}.")
+    if status == "unknown":
+        return None
+    raw_conf = state.get("confidence", 0.0)
+    if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float)):
+        raise ValidationError(f"Indicator '{ind_id}' confidence must be numeric.")
+    confidence = float(raw_conf)
+    if not math.isfinite(confidence) or confidence < 0.0 or confidence > 1.0:
+        raise ValidationError(
+            f"Indicator '{ind_id}' confidence={confidence} must be in [0.0, 1.0]."
         )
+    if confidence == 0.0:
+        return None
 
+    log_likes = {
+        h: math.log(_effective_likelihood(ind.likelihoods[h], status, confidence))
+        for h in HYPOTHESIS_IDS
+    }
+    # Strength score ensures deterministic descending ordering before damping.
+    return _AssessedIndicator(
+        max_log_spread=max(log_likes.values()) - min(log_likes.values()),
+        indicator=ind,
+        status=status,
+        confidence=confidence,
+        source=str(state.get("source", "structured")),
+        conflict_flagged=bool(state.get("conflict_flagged", False)),
+        log_likelihoods=log_likes,
+    )
+
+
+def _apply_intra_tier_damping(
+    assessed_by_tier: dict[str, list[_AssessedIndicator]],
+) -> tuple[dict[str, float], list[dict[str, Any]]]:
+    """Rank indicators within each tier and apply 1 / sqrt(rank) correlation damping."""
     log_deltas_total = {h: 0.0 for h in HYPOTHESIS_IDS}
     drivers: list[dict[str, Any]] = []
 
@@ -143,7 +127,7 @@ def _evaluate_damped_indicators(
             damping = 1.0 / math.sqrt(rank_idx)
             raw_deltas: dict[str, float] = {}
             for h_id in HYPOTHESIS_IDS:
-                delta = damping * math.log(item.effective_likelihoods[h_id])
+                delta = damping * item.log_likelihoods[h_id]
                 log_deltas_total[h_id] += delta
                 raw_deltas[h_id] = delta
 
@@ -171,6 +155,39 @@ def _evaluate_damped_indicators(
             )
 
     drivers.sort(key=lambda d: (-d["impact_spread"], d["id"]))
+    return log_deltas_total, drivers
+
+
+def _evaluate_damped_indicators(
+    indicator_states: dict[str, dict[str, Any]],
+    assets: LoadedAssets,
+) -> _DampedEvaluation:
+    """Validate assessed indicators once and compute damped log-likelihood attribution."""
+    if not isinstance(indicator_states, dict):
+        raise ValidationError("indicator_states must be a JSON object.")
+
+    assessed_by_tier: dict[str, list[_AssessedIndicator]] = defaultdict(list)
+    tier_active_weights: dict[str, float] = defaultdict(float)
+    tier_present_lists: dict[str, list[str]] = defaultdict(list)
+    tier_absent_lists: dict[str, list[str]] = defaultdict(list)
+    present_count = 0
+    absent_count = 0
+
+    for ind_id, state in indicator_states.items():
+        assessed = _parse_assessed_indicator(ind_id, state, assets)
+        if assessed is None:
+            continue
+        ind = assessed.indicator
+        if assessed.status == "present":
+            present_count += 1
+            tier_active_weights[ind.tier] += ind.severity_weight * assessed.confidence
+            tier_present_lists[ind.tier].append(ind.id)
+        else:
+            absent_count += 1
+            tier_absent_lists[ind.tier].append(ind.id)
+        assessed_by_tier[ind.tier].append(assessed)
+
+    log_deltas_total, drivers = _apply_intra_tier_damping(assessed_by_tier)
     return _DampedEvaluation(
         log_deltas_total=log_deltas_total,
         drivers=drivers,
@@ -207,10 +224,7 @@ def _build_tier_breakdown(
     core_tiers_covered = 0
     blind_spots: list[str] = []
 
-    ordered_tiers = sorted(
-        assets.tiers_by_id.values(), key=lambda t: int(t.get("priority", 99))
-    )
-    for tier_obj in ordered_tiers:
+    for tier_obj in assets.tiers_by_id.values():
         t_id = tier_obj["id"]
         is_core = bool(tier_obj.get("core_ci_tier", False))
         is_covered = t_id in explicitly_covered

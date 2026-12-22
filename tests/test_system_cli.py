@@ -17,6 +17,7 @@ FIXTURES_PATH = PROJECT_ROOT / "tests" / "fixtures" / "synthetic_scenarios.json"
 def _run_cli(
     args: list[str],
     env_overrides: dict[str, str] | None = None,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     if env_overrides:
@@ -28,6 +29,7 @@ def _run_cli(
         text=True,
         encoding="utf-8",
         env=env,
+        timeout=timeout,
         check=False,
     )
 
@@ -451,3 +453,89 @@ def test_cli_bom_narrative_null_observations_and_safe_purge_staging(
             assert session_file.exists()
         finally:
             ro_dir.chmod(0o755)
+
+
+def test_cli_rejects_excessive_raw_whitespace_fifo_and_hardlink_collisions(
+    tmp_path: Path,
+) -> None:
+    session_file = tmp_path / "hardened_session.json"
+    init_p = _run_cli(["init-session", "--session-file", str(session_file)])
+    assert init_p.returncode == 0, init_p.stderr
+
+    # Huge leading/trailing whitespace exceeding the raw I/O cap must fail closed.
+    huge_ws = tmp_path / "huge_ws.txt"
+    huge_ws.write_text((" " * 350_000) + "Met overseas.", encoding="utf-8")
+    ws_proc = _run_cli(
+        [
+            "analyze-turn",
+            "--session-file",
+            str(session_file),
+            "--narrative-file",
+            str(huge_ws),
+        ]
+    )
+    assert ws_proc.returncode == 2
+    assert json.loads(ws_proc.stderr)["error_type"] == "ValidationError"
+
+    # Named pipes (FIFOs) must be rejected immediately without hanging.
+    if hasattr(os, "mkfifo"):
+        fifo_path = tmp_path / "narrative.fifo"
+        try:
+            os.mkfifo(fifo_path)
+        except OSError:
+            fifo_path = None
+        if fifo_path is not None:
+            fifo_proc = _run_cli(
+                [
+                    "analyze-turn",
+                    "--session-file",
+                    str(session_file),
+                    "--narrative-file",
+                    str(fifo_path),
+                ],
+                timeout=5.0,
+            )
+            assert fifo_proc.returncode == 2
+            assert json.loads(fifo_proc.stderr)["error_type"] == "ValidationError"
+
+    # Hard-linked output paths colliding with --session-file or each other must fail closed.
+    if hasattr(os, "link"):
+        session_alias = tmp_path / "session_hardlink.json"
+        try:
+            os.link(session_file, session_alias)
+        except OSError:
+            session_alias = None
+        if session_alias is not None:
+            hl_proc = _run_cli(
+                [
+                    "generate-report",
+                    "--session-file",
+                    str(session_file),
+                    "--output-json",
+                    str(session_alias),
+                    "--purge-session",
+                ]
+            )
+            assert hl_proc.returncode == 2
+            assert session_file.exists()
+
+        md_file = tmp_path / "out_a.md"
+        md_file.write_text("existing", encoding="utf-8")
+        json_alias = tmp_path / "out_b.json"
+        try:
+            os.link(md_file, json_alias)
+        except OSError:
+            json_alias = None
+        if json_alias is not None:
+            pair_proc = _run_cli(
+                [
+                    "generate-report",
+                    "--session-file",
+                    str(session_file),
+                    "--output-md",
+                    str(md_file),
+                    "--output-json",
+                    str(json_alias),
+                ]
+            )
+            assert pair_proc.returncode == 2

@@ -11,8 +11,10 @@ import json
 import os
 import sys
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 # Ensure relative imports succeed whether executed as `python3 scripts/honeypot_cli.py`
 # or `python3 -m scripts.honeypot_cli` from the repository root.
@@ -40,6 +42,7 @@ from scripts.interview_engine import (
 from scripts.report_generator import generate_report
 from scripts.sanitizer import (
     MAX_NARRATIVE_LENGTH,
+    open_regular_text_file,
     secure_purge_file,
     stage_atomic_write_bytes,
     validate_safe_path,
@@ -53,13 +56,18 @@ from scripts.taxonomy_engine import (
 _NARRATIVE_READ_CHUNK_CHARS = 8192
 
 
-def _parse_json_arg(raw: str | None, field_name: str) -> Any:
+def _parse_observations_json(raw: str | None) -> Any:
     if raw is None:
         return None
     try:
-        return json.loads(raw)
+        parsed = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise ValidationError(f"Invalid JSON passed to {field_name}: {exc}") from exc
+        raise ValidationError(
+            f"Invalid JSON passed to --observations-json: {exc}"
+        ) from exc
+    if parsed is None:
+        raise ValidationError("--observations-json must be a JSON array, not null.")
+    return parsed
 
 
 def _load_session_from_args(
@@ -81,54 +89,76 @@ def _load_session_from_args(
     )
 
 
-def _read_bounded_narrative(narrative_path: Path) -> str:
-    """Read a narrative file in bounded chunks so oversized files never exhaust RAM."""
+def _read_stripped_bounded(
+    handle: TextIO,
+    max_length: int = MAX_NARRATIVE_LENGTH,
+    max_raw_chars: int | None = None,
+) -> str:
+    """Stream-read and strip text while bounding RAM, raw I/O, and stripped length.
+
+    Trailing whitespace at EOF is discarded without unbounded buffering; once
+    non-whitespace follows it, internal whitespace counts toward max_length, so
+    pending_ws_len keeps accumulating even after pending_ws is cleared past max_length.
+    """
+    raw_limit = (
+        max(max_length * 16, 256_000) if max_raw_chars is None else max_raw_chars
+    )
     parts: list[str] = []
     pending_ws: list[str] = []
     content_len = 0
     pending_ws_len = 0
-    try:
-        with narrative_path.open("r", encoding="utf-8-sig") as handle:
-            while True:
-                chunk = handle.read(_NARRATIVE_READ_CHUNK_CHARS)
-                if not chunk:
-                    break
-                if "\x00" in chunk:
-                    raise ValidationError(
-                        "Narrative input contains illegal null byte characters."
-                    )
-                if content_len == 0:
-                    chunk = chunk.lstrip()
-                    if not chunk:
-                        continue
-                rstripped = chunk.rstrip()
-                if not rstripped:
-                    pending_ws_len += len(chunk)
-                    if content_len + pending_ws_len <= MAX_NARRATIVE_LENGTH:
-                        pending_ws.append(chunk)
-                    elif pending_ws:
-                        pending_ws.clear()
-                    continue
+    total_chars_read = 0
 
-                new_content_len = content_len + pending_ws_len + len(rstripped)
-                if new_content_len > MAX_NARRATIVE_LENGTH:
-                    raise ValidationError(
-                        f"Narrative input exceeds maximum permitted length of {MAX_NARRATIVE_LENGTH} characters."
-                    )
-                if pending_ws:
-                    parts.extend(pending_ws)
-                    pending_ws.clear()
-                parts.append(rstripped)
-                content_len = new_content_len
-                trailing_ws = chunk[len(rstripped) :]
-                pending_ws_len = len(trailing_ws)
-                if trailing_ws and content_len + pending_ws_len <= MAX_NARRATIVE_LENGTH:
-                    pending_ws.append(trailing_ws)
+    while chunk := handle.read(_NARRATIVE_READ_CHUNK_CHARS):
+        total_chars_read += len(chunk)
+        if total_chars_read > raw_limit:
+            raise ValidationError(
+                f"Narrative input exceeds maximum raw size of {raw_limit} characters."
+            )
+        if "\x00" in chunk:
+            raise ValidationError(
+                "Narrative input contains illegal null byte characters."
+            )
+        if content_len == 0:
+            chunk = chunk.lstrip()
+            if not chunk:
+                continue
+        rstripped = chunk.rstrip()
+        if not rstripped:
+            pending_ws_len += len(chunk)
+            if content_len + pending_ws_len <= max_length:
+                pending_ws.append(chunk)
+            elif pending_ws:
+                pending_ws.clear()
+            continue
+
+        new_content_len = content_len + pending_ws_len + len(rstripped)
+        if new_content_len > max_length:
+            raise ValidationError(
+                f"Narrative input exceeds maximum permitted length of {max_length} characters."
+            )
+        if pending_ws:
+            parts.extend(pending_ws)
+            pending_ws.clear()
+        parts.append(rstripped)
+        content_len = new_content_len
+        trailing_ws = chunk[len(rstripped) :]
+        pending_ws_len = len(trailing_ws)
+        if trailing_ws and content_len + pending_ws_len <= max_length:
+            pending_ws.append(trailing_ws)
+
+    return "".join(parts)
+
+
+def _read_bounded_narrative(narrative_path: Path) -> str:
+    """Read a regular narrative file in bounded chunks without symlink/FIFO hazards."""
+    try:
+        with open_regular_text_file(narrative_path) as handle:
+            return _read_stripped_bounded(handle)
     except (OSError, UnicodeDecodeError) as exc:
         raise ValidationError(
             f"Unable to read narrative file ({narrative_path}): {exc}"
         ) from exc
-    return "".join(parts)
 
 
 def _load_narrative_from_args(args: argparse.Namespace) -> str:
@@ -190,9 +220,7 @@ def _cmd_analyze_turn(args: argparse.Namespace) -> int:
     session = _load_session_from_args(args, assets=assets)
     narrative_text = _load_narrative_from_args(args)
 
-    observations = _parse_json_arg(args.observations_json, "--observations-json")
-    if args.observations_json is not None and observations is None:
-        raise ValidationError("--observations-json must be a JSON array, not null.")
+    observations = _parse_observations_json(args.observations_json)
     result = process_turn(
         session=session,
         narrative=narrative_text,
@@ -230,9 +258,7 @@ def _cmd_score(args: argparse.Namespace) -> int:
         risk_profile = args.risk_profile or session.get("risk_profile", "standard")
         covered_tiers = session.get("covered_tiers", [])
     elif has_obs:
-        obs_raw = _parse_json_arg(args.observations_json, "--observations-json")
-        if obs_raw is None:
-            raise ValidationError("--observations-json must be a JSON array, not null.")
+        obs_raw = _parse_observations_json(args.observations_json)
         validated = validate_structured_observations(obs_raw, assets.indicators_by_id)
         indicator_states = {
             item["id"]: {
@@ -267,10 +293,19 @@ def _cmd_score(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_generate_report(args: argparse.Namespace) -> int:
-    if args.purge_session and args.session_file is None:
-        raise ValidationError("--purge-session requires --session-file.")
+def _same_target_file(a: Path, b: Path) -> bool:
+    """Return True if two paths refer to the same file lexically or by inode."""
+    if a == b:
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
 
+
+def _resolve_report_output_paths(
+    args: argparse.Namespace,
+) -> tuple[Path | None, Path | None]:
     md_path = (
         validate_safe_path(args.output_md, must_exist=False)
         if args.output_md is not None
@@ -286,13 +321,57 @@ def _cmd_generate_report(args: argparse.Namespace) -> int:
         if args.session_file is not None
         else None
     )
-    if md_path is not None and json_path is not None and md_path == json_path:
-        raise ValidationError("--output-md and --output-json must not refer to the same file.")
-    if session_path is not None and session_path in (md_path, json_path):
+    if md_path is not None and json_path is not None and _same_target_file(md_path, json_path):
+        raise ValidationError(
+            "--output-md and --output-json must not refer to the same file."
+        )
+    if session_path is not None and any(
+        out_path is not None and _same_target_file(session_path, out_path)
+        for out_path in (md_path, json_path)
+    ):
         raise ValidationError(
             "Report output paths (--output-md/--output-json) must not collide with --session-file."
         )
+    return md_path, json_path
 
+
+@contextmanager
+def _staged_report_outputs(
+    outputs: list[tuple[Path, bytes]],
+) -> Iterator[None]:
+    """Stage output files before yield, commit on success, and unlink temps on error."""
+    staged: list[tuple[Path, Path]] = []
+    try:
+        for dest_path, payload in outputs:
+            try:
+                tmp_path = stage_atomic_write_bytes(dest_path, payload)
+            except OSError as exc:
+                raise SessionError(f"Failed to write report output file: {exc}") from exc
+            staged.append((tmp_path, dest_path))
+
+        yield
+
+        for tmp_path, dest_path in staged:
+            try:
+                os.replace(tmp_path, dest_path)
+            except OSError as exc:
+                raise SessionError(
+                    f"Failed to finalize report output file: {exc}"
+                ) from exc
+        staged.clear()
+    finally:
+        for tmp_path, _ in staged:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _cmd_generate_report(args: argparse.Namespace) -> int:
+    if args.purge_session and args.session_file is None:
+        raise ValidationError("--purge-session requires --session-file.")
+
+    md_path, json_path = _resolve_report_output_paths(args)
     assets = load_and_validate_assets(args.assets_dir)
     session = _load_session_from_args(args, assets=assets)
 
@@ -303,63 +382,35 @@ def _cmd_generate_report(args: argparse.Namespace) -> int:
         session_purged=bool(args.purge_session),
     )
 
-    # Stage output files before purging or mutating the session so unwritable output
-    # paths never destroy the session file, and purge failures never publish stale outputs.
-    staged: list[tuple[Path, Path]] = []
-    try:
-        try:
-            if md_path is not None:
-                staged.append(
-                    (
-                        stage_atomic_write_bytes(
-                            md_path, report_bundle["report_markdown"].encode("utf-8")
-                        ),
-                        md_path,
-                    )
-                )
-            if json_path is not None:
-                staged.append(
-                    (
-                        stage_atomic_write_bytes(
-                            json_path,
-                            json.dumps(
-                                report_bundle["report_json"], indent=2, allow_nan=False
-                            ).encode("utf-8"),
-                        ),
-                        json_path,
-                    )
-                )
-        except OSError as exc:
-            raise SessionError(f"Failed to write report output file: {exc}") from exc
+    outputs: list[tuple[Path, bytes]] = []
+    if md_path is not None:
+        outputs.append((md_path, report_bundle["report_markdown"].encode("utf-8")))
+    if json_path is not None:
+        outputs.append(
+            (
+                json_path,
+                json.dumps(
+                    report_bundle["report_json"], indent=2, allow_nan=False
+                ).encode("utf-8"),
+            )
+        )
 
-        purged = False
-        purge_details: dict[str, Any] | None = None
+    # Stage outputs before purging or mutating the session so unwritable output
+    # paths never destroy the session file, and purge failures never publish stale outputs.
+    purge_details: dict[str, Any] | None = None
+    with _staged_report_outputs(outputs):
         if args.purge_session:
             purge_details = secure_purge_file(args.session_file)
-            purged = True
         elif args.session_file is not None:
             session["stage"] = "completed"
             save_session_to_file(session, args.session_file)
-
-        try:
-            for tmp_path, dest_path in staged:
-                os.replace(tmp_path, dest_path)
-            staged.clear()
-        except OSError as exc:
-            raise SessionError(f"Failed to finalize report output file: {exc}") from exc
-    finally:
-        for tmp_path, _ in staged:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
     emit_json(
         {
             "status": "ok",
             "report_json": report_bundle["report_json"],
             "report_markdown": report_bundle["report_markdown"],
-            "session_purged": purged,
+            "session_purged": purge_details is not None,
             "purge_details": purge_details,
         }
     )

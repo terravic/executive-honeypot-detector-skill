@@ -12,12 +12,13 @@ import logging
 import math
 import re
 import string
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from scripts import TaxonomyError, ValidationError, get_assets_dir
-from scripts.sanitizer import make_safe_excerpt, sanitize_text
+from scripts.sanitizer import MAX_NARRATIVE_LENGTH, make_safe_excerpt, sanitize_text
 
 logger = logging.getLogger("honeypot_skill.taxonomy")
 
@@ -274,6 +275,94 @@ def _validate_tiers_and_probes(
     return tiers_by_id, probes_map
 
 
+def _compile_pattern_list(
+    item: dict[str, Any],
+    ind_id: str,
+    pat_key: str,
+) -> tuple[re.Pattern[str], ...]:
+    raw_pats = item.get(pat_key, [])
+    if not isinstance(raw_pats, list) or not all(isinstance(p, str) for p in raw_pats):
+        raise TaxonomyError(
+            f"Indicator '{ind_id}' {pat_key} must be a list of regex strings."
+        )
+    try:
+        return tuple(re.compile(p, re.IGNORECASE) for p in raw_pats)
+    except re.error as exc:
+        raise TaxonomyError(
+            f"Invalid regex pattern in indicator '{ind_id}': {exc}"
+        ) from exc
+
+
+def _compile_single_indicator(
+    item: Any,
+    tiers_by_id: dict[str, dict[str, Any]],
+    probes_map: dict[str, Any],
+) -> CompiledIndicator:
+    if not isinstance(item, dict):
+        raise TaxonomyError("Each indicator entry must be a JSON object.")
+    ind_id = item.get("id")
+    if not isinstance(ind_id, str) or not ind_id:
+        raise TaxonomyError(f"Missing or invalid indicator id: {ind_id!r}")
+
+    tier_id = item.get("tier")
+    if not isinstance(tier_id, str) or tier_id not in tiers_by_id:
+        raise TaxonomyError(
+            f"Indicator '{ind_id}' references unknown tier {tier_id!r}."
+        )
+
+    followup_id = item.get("followup_probe_id")
+    if not isinstance(followup_id, str) or followup_id not in probes_map:
+        raise TaxonomyError(
+            f"Indicator '{ind_id}' references unknown followup_probe_id {followup_id!r}."
+        )
+
+    ind_name = _require_non_empty_str(item, "name", f"Indicator '{ind_id}'")
+    ind_stage = _require_non_empty_str(item, "stage_mapping", f"Indicator '{ind_id}'")
+
+    likelihoods = item.get("likelihoods")
+    if not isinstance(likelihoods, dict) or set(likelihoods.keys()) != set(HYPOTHESIS_IDS):
+        raise TaxonomyError(
+            f"Indicator '{ind_id}' likelihoods must contain exact hypotheses {HYPOTHESIS_IDS}."
+        )
+    parsed_likelihoods: dict[str, float] = {}
+    for h_id, val in likelihoods.items():
+        fval = _parse_asset_float(val, f"Indicator '{ind_id}' likelihood '{h_id}'")
+        if not (0.0 < fval < 1.0):
+            raise TaxonomyError(
+                f"Indicator '{ind_id}' likelihood '{h_id}'={fval} must be strictly in (0, 1)."
+            )
+        parsed_likelihoods[h_id] = fval
+
+    weight = _parse_asset_float(
+        item.get("severity_weight"), f"Indicator '{ind_id}' severity_weight"
+    )
+    if not (1.0 <= weight <= 5.0):
+        raise TaxonomyError(
+            f"Indicator '{ind_id}' severity_weight={weight} must be within [1.0, 5.0]."
+        )
+
+    positive_patterns = _compile_pattern_list(item, ind_id, "positive_patterns")
+    negation_patterns = _compile_pattern_list(item, ind_id, "negation_patterns")
+    if not positive_patterns:
+        raise TaxonomyError(
+            f"Indicator '{ind_id}' must define at least one positive_patterns regex."
+        )
+
+    return CompiledIndicator(
+        id=ind_id,
+        tier=tier_id,
+        stage_mapping=ind_stage,
+        name=ind_name,
+        description=str(item.get("description", "")),
+        severity_weight=weight,
+        likelihoods=parsed_likelihoods,
+        positive_patterns=positive_patterns,
+        negation_patterns=negation_patterns,
+        followup_probe_id=followup_id,
+        dynamic_action=str(item.get("dynamic_action", "")),
+    )
+
+
 def _compile_indicators(
     taxonomy: dict[str, Any],
     tiers_by_id: dict[str, dict[str, Any]],
@@ -290,79 +379,10 @@ def _compile_indicators(
 
     indicators_by_id: dict[str, CompiledIndicator] = {}
     for item in raw_indicators:
-        if not isinstance(item, dict):
-            raise TaxonomyError("Each indicator entry must be a JSON object.")
-        ind_id = item.get("id")
-        if not isinstance(ind_id, str) or not ind_id or ind_id in indicators_by_id:
-            raise TaxonomyError(f"Duplicate or missing indicator id: {ind_id!r}")
-
-        tier_id = item.get("tier")
-        if not isinstance(tier_id, str) or tier_id not in tiers_by_id:
-            raise TaxonomyError(f"Indicator '{ind_id}' references unknown tier {tier_id!r}.")
-
-        followup_id = item.get("followup_probe_id")
-        if not isinstance(followup_id, str) or followup_id not in probes_map:
-            raise TaxonomyError(
-                f"Indicator '{ind_id}' references unknown followup_probe_id {followup_id!r}."
-            )
-
-        ind_name = _require_non_empty_str(item, "name", f"Indicator '{ind_id}'")
-        ind_stage = _require_non_empty_str(item, "stage_mapping", f"Indicator '{ind_id}'")
-
-        likelihoods = item.get("likelihoods")
-        if not isinstance(likelihoods, dict) or set(likelihoods.keys()) != set(HYPOTHESIS_IDS):
-            raise TaxonomyError(
-                f"Indicator '{ind_id}' likelihoods must contain exact hypotheses {HYPOTHESIS_IDS}."
-            )
-        parsed_likelihoods: dict[str, float] = {}
-        for h_id, val in likelihoods.items():
-            fval = _parse_asset_float(val, f"Indicator '{ind_id}' likelihood '{h_id}'")
-            if not (0.0 < fval < 1.0):
-                raise TaxonomyError(
-                    f"Indicator '{ind_id}' likelihood '{h_id}'={fval} must be strictly in (0, 1)."
-                )
-            parsed_likelihoods[h_id] = fval
-
-        weight = _parse_asset_float(
-            item.get("severity_weight"), f"Indicator '{ind_id}' severity_weight"
-        )
-        if not (1.0 <= weight <= 5.0):
-            raise TaxonomyError(
-                f"Indicator '{ind_id}' severity_weight={weight} must be within [1.0, 5.0]."
-            )
-
-        compiled_lists: dict[str, tuple[re.Pattern[str], ...]] = {}
-        for pat_key in ("positive_patterns", "negation_patterns"):
-            raw_pats = item.get(pat_key, [])
-            if not isinstance(raw_pats, list) or not all(isinstance(p, str) for p in raw_pats):
-                raise TaxonomyError(
-                    f"Indicator '{ind_id}' {pat_key} must be a list of regex strings."
-                )
-            try:
-                compiled_lists[pat_key] = tuple(re.compile(p, re.IGNORECASE) for p in raw_pats)
-            except re.error as exc:
-                raise TaxonomyError(
-                    f"Invalid regex pattern in indicator '{ind_id}': {exc}"
-                ) from exc
-
-        if not compiled_lists["positive_patterns"]:
-            raise TaxonomyError(
-                f"Indicator '{ind_id}' must define at least one positive_patterns regex."
-            )
-
-        indicators_by_id[ind_id] = CompiledIndicator(
-            id=ind_id,
-            tier=tier_id,
-            stage_mapping=ind_stage,
-            name=ind_name,
-            description=str(item.get("description", "")),
-            severity_weight=weight,
-            likelihoods=parsed_likelihoods,
-            positive_patterns=compiled_lists["positive_patterns"],
-            negation_patterns=compiled_lists["negation_patterns"],
-            followup_probe_id=followup_id,
-            dynamic_action=str(item.get("dynamic_action", "")),
-        )
+        compiled = _compile_single_indicator(item, tiers_by_id, probes_map)
+        if compiled.id in indicators_by_id:
+            raise TaxonomyError(f"Duplicate indicator id: {compiled.id!r}")
+        indicators_by_id[compiled.id] = compiled
     return indicators_by_id
 
 
@@ -407,17 +427,17 @@ def _validate_probes_metadata(
     tiers_by_id: dict[str, dict[str, Any]],
 ) -> None:
     inception = probes_cfg.get("inception_prompt")
-    inception_tier = inception.get("tier") if isinstance(inception, dict) else None
-    if (
-        not isinstance(inception, dict)
-        or not isinstance(inception.get("probe_id"), str)
-        or not inception["probe_id"].strip()
-        or not isinstance(inception_tier, str)
-        or inception_tier not in tiers_by_id
-        or not isinstance(inception.get("question"), str)
-        or not inception["question"].strip()
-    ):
-        raise TaxonomyError("probes_and_countermeasures.json missing valid 'inception_prompt'.")
+    if not isinstance(inception, dict):
+        raise TaxonomyError(
+            "probes_and_countermeasures.json missing valid 'inception_prompt'."
+        )
+    _require_non_empty_str(inception, "probe_id", "inception_prompt")
+    _require_non_empty_str(inception, "question", "inception_prompt")
+    inception_tier = inception.get("tier")
+    if not isinstance(inception_tier, str) or inception_tier not in tiers_by_id:
+        raise TaxonomyError(
+            f"inception_prompt references unknown tier {inception_tier!r}."
+        )
 
     countermeasures = probes_cfg.get("countermeasures")
     if not isinstance(countermeasures, dict) or set(countermeasures.keys()) != set(HYPOTHESIS_IDS):
@@ -536,7 +556,16 @@ def validate_structured_observations(
             raw_evidence = ""
         if not isinstance(raw_evidence, str):
             raise ValidationError(f"Observation '{ind_id}' evidence must be a string.")
+        if "\x00" in raw_evidence:
+            raise ValidationError(
+                f"Observation '{ind_id}' evidence contains illegal null byte characters."
+            )
         evidence = raw_evidence.strip()
+        if len(evidence) > MAX_NARRATIVE_LENGTH:
+            raise ValidationError(
+                f"Observation '{ind_id}' evidence exceeds maximum permitted length of "
+                f"{MAX_NARRATIVE_LENGTH} characters."
+            )
         validated.append(
             {
                 "id": ind_id,
@@ -585,11 +614,18 @@ def _has_unnegated_positive_match(
     return False
 
 
+@dataclass(frozen=True)
+class _RegexSignal:
+    status: str | None
+    confidence: float
+    conflict_flagged: bool
+
+
 def _evaluate_regex_signal(
     sanitized_text: str,
     ind: CompiledIndicator,
-) -> tuple[str | None, float, bool]:
-    """Return (status, confidence, conflict_flagged) from regex patterns alone."""
+) -> _RegexSignal:
+    """Evaluate positive and negation regex patterns for one indicator."""
     neg_spans = [
         match.span()
         for p in ind.negation_patterns
@@ -601,68 +637,133 @@ def _evaluate_regex_signal(
     )
     if pos_hit and neg_hit:
         # Conflicting signals within the same turn trigger conservative low-confidence flag.
-        return "present", _REGEX_CONFLICT_CONFIDENCE, True
+        return _RegexSignal("present", _REGEX_CONFLICT_CONFIDENCE, True)
     if pos_hit:
-        return "present", _REGEX_MATCH_CONFIDENCE, False
+        return _RegexSignal("present", _REGEX_MATCH_CONFIDENCE, False)
     if neg_hit:
-        return "absent", _REGEX_MATCH_CONFIDENCE, False
-    return None, 0.0, False
+        return _RegexSignal("absent", _REGEX_MATCH_CONFIDENCE, False)
+    return _RegexSignal(None, 0.0, False)
+
+
+def _reconcile_with_prior(
+    record: dict[str, Any],
+    prior: dict[str, Any] | None,
+) -> None:
+    """Update a current-turn indicator record in place against cross-turn prior state."""
+    if not prior or prior.get("status") not in {"present", "absent"}:
+        return
+    prior_conf = float(prior.get("confidence", 0.0))
+    if prior["status"] != record["status"]:
+        record["conflict_flagged"] = True
+        # Regex-only contradictions defer to a higher-confidence prior;
+        # explicit structured observations override prior state.
+        if record["source"] == "regex" and record["confidence"] < prior_conf:
+            record["status"] = prior["status"]
+            record["confidence"] = prior_conf
+        return
+
+    record["confidence"] = max(prior_conf, record["confidence"])
+    if prior.get("source") != record["source"]:
+        record["source"] = "hybrid"
 
 
 def _resolve_turn_indicator(
     ind: CompiledIndicator,
-    regex_signal: tuple[str | None, float, bool],
+    regex_signal: _RegexSignal,
     struct_item: dict[str, Any] | None,
     prior: dict[str, Any] | None,
     excerpt: str,
 ) -> dict[str, Any] | None:
     """Merge regex, structured observation, and cross-turn prior state for one indicator."""
-    regex_status, regex_conf, conflict_flagged = regex_signal
     if struct_item is not None and struct_item["status"] != "unknown":
-        final_status = struct_item["status"]
-        final_conf = struct_item["confidence"]
+        status = struct_item["status"]
+        confidence = struct_item["confidence"]
         raw_evidence = struct_item["evidence"]
         evidence_excerpt = make_safe_excerpt(raw_evidence) if raw_evidence else excerpt
-        if regex_status is None:
-            source = "structured"
-        elif regex_status == final_status:
+        if regex_signal.status == status:
             source = "hybrid"
-            final_conf = max(final_conf, regex_conf)
+            confidence = max(confidence, regex_signal.confidence)
+            conflict_flagged = regex_signal.conflict_flagged
         else:
             source = "structured"
-            conflict_flagged = True
-    elif regex_status is not None:
-        final_status = regex_status
-        final_conf = regex_conf
+            conflict_flagged = (
+                regex_signal.conflict_flagged or regex_signal.status is not None
+            )
+    elif regex_signal.status is not None:
+        status = regex_signal.status
+        confidence = regex_signal.confidence
         evidence_excerpt = excerpt
         source = "regex"
+        conflict_flagged = regex_signal.conflict_flagged
     else:
         # Explicit 'unknown' observation clears nothing unless absent from map.
         return None
 
-    if prior and prior.get("status") in {"present", "absent"}:
-        prior_conf = float(prior.get("confidence", 0.0))
-        if prior["status"] != final_status:
-            conflict_flagged = True
-            # Preserve higher-confidence state on cross-turn contradiction,
-            # preferring explicit structured evidence on ties.
-            if final_conf < prior_conf and source == "regex":
-                final_status = prior["status"]
-                final_conf = prior_conf
-        else:
-            final_conf = max(prior_conf, final_conf)
-            if prior.get("source") != source:
-                source = "hybrid"
-
-    return {
+    record: dict[str, Any] = {
         "id": ind.id,
         "tier": ind.tier,
-        "status": final_status,
-        "confidence": round(final_conf, 4),
+        "status": status,
+        "confidence": confidence,
         "source": source,
         "evidence_excerpt": evidence_excerpt,
         "conflict_flagged": conflict_flagged,
     }
+    _reconcile_with_prior(record, prior)
+    record["confidence"] = round(record["confidence"], 4)
+    return record
+
+
+def _sanitize_structured_observations(
+    structured_observations: list[dict[str, Any]] | None,
+    indicators_by_id: dict[str, CompiledIndicator],
+    sensitive_terms: list[str] | None,
+) -> tuple[dict[str, dict[str, Any]], int, dict[str, int]]:
+    """Validate structured observations and OPSEC-sanitize their evidence fields."""
+    validated_obs = validate_structured_observations(
+        structured_observations, indicators_by_id
+    )
+    structured_map: dict[str, dict[str, Any]] = {}
+    obs_redactions = 0
+    category_counts: Counter[str] = Counter()
+    for item in validated_obs:
+        raw_ev = item["evidence"]
+        if raw_ev:
+            ev_san = sanitize_text(raw_ev, sensitive_terms=sensitive_terms)
+            obs_redactions += ev_san.redaction_count
+            category_counts.update(ev_san.redacted_categories)
+            item = {**item, "evidence": ev_san.sanitized_text}
+        structured_map[item["id"]] = item
+    return structured_map, obs_redactions, dict(category_counts)
+
+
+def _collect_followups(
+    turn_matches: list[dict[str, Any]],
+    assets: LoadedAssets,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Collect triggered dynamic follow-up rules and deduplicated follow-up probes."""
+    present_turn_ids = {
+        m["id"] for m in turn_matches if m["status"] == "present"
+    }
+    triggered_rules: list[dict[str, Any]] = []
+    followup_probes: list[str] = []
+    seen_probes: set[str] = set()
+
+    def _queue_probe(probe_id: str) -> None:
+        if probe_id not in seen_probes:
+            seen_probes.add(probe_id)
+            followup_probes.append(probe_id)
+
+    for match in turn_matches:
+        if match["status"] == "present":
+            _queue_probe(assets.indicators_by_id[match["id"]].followup_probe_id)
+
+    for rule in assets.probes_config.get("dynamic_followup_rules", []):
+        if not present_turn_ids.isdisjoint(rule.get("trigger_indicators", ())):
+            triggered_rules.append(rule)
+            for p_id in rule.get("priority_probes", []):
+                _queue_probe(p_id)
+
+    return triggered_rules, followup_probes
 
 
 def extract_indicators(
@@ -679,21 +780,11 @@ def extract_indicators(
     dynamic follow-up rules, newly covered tier IDs, inferred Canary domain,
     and observation-evidence redaction telemetry.
     """
-    validated_obs = validate_structured_observations(
-        structured_observations, assets.indicators_by_id
+    structured_map, obs_redactions, obs_redacted_categories = (
+        _sanitize_structured_observations(
+            structured_observations, assets.indicators_by_id, sensitive_terms
+        )
     )
-    structured_map: dict[str, dict[str, Any]] = {}
-    obs_redactions = 0
-    obs_redacted_categories: dict[str, int] = {}
-    for item in validated_obs:
-        raw_ev = item["evidence"]
-        if raw_ev:
-            ev_san = sanitize_text(raw_ev, sensitive_terms=sensitive_terms)
-            obs_redactions += ev_san.redaction_count
-            for cat, cnt in ev_san.redacted_categories.items():
-                obs_redacted_categories[cat] = obs_redacted_categories.get(cat, 0) + cnt
-            item = {**item, "evidence": ev_san.sanitized_text}
-        structured_map[item["id"]] = item
 
     merged: dict[str, dict[str, Any]] = {
         k: dict(v) for k, v in (existing_indicators or {}).items()
@@ -705,7 +796,7 @@ def extract_indicators(
     for ind_id, ind in assets.indicators_by_id.items():
         regex_signal = _evaluate_regex_signal(sanitized_text, ind)
         struct_item = structured_map.get(ind_id)
-        if regex_signal[0] is None and struct_item is None:
+        if regex_signal.status is None and struct_item is None:
             continue
         record = _resolve_turn_indicator(
             ind=ind,
@@ -720,30 +811,10 @@ def extract_indicators(
         turn_matches.append(record)
         touched_tiers.add(ind.tier)
 
-    # Identify dynamic follow-up rules activated by indicators marked present in this turn.
-    present_turn_ids = {
-        m["id"] for m in turn_matches if m["status"] == "present"
-    }
+    triggered_rules, followup_probes = _collect_followups(turn_matches, assets)
     all_present_ids = {
         k for k, v in merged.items() if v.get("status") == "present"
     }
-
-    triggered_rules: list[dict[str, Any]] = []
-    followup_probes: list[str] = []
-
-    for m in turn_matches:
-        if m["status"] == "present":
-            ind = assets.indicators_by_id[m["id"]]
-            if ind.followup_probe_id not in followup_probes:
-                followup_probes.append(ind.followup_probe_id)
-
-    for rule in assets.probes_config.get("dynamic_followup_rules", []):
-        if present_turn_ids.intersection(rule.get("trigger_indicators", ())):
-            triggered_rules.append(rule)
-            for p_id in rule.get("priority_probes", []):
-                if p_id not in followup_probes:
-                    followup_probes.append(p_id)
-
     canary_domain = infer_canary_domain(
         sanitized_text,
         all_present_ids,

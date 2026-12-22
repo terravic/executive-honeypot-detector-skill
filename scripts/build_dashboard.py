@@ -43,7 +43,12 @@ from scripts.interview_engine import (
     validate_session_dict,
 )
 from scripts.report_generator import generate_report
-from scripts.sanitizer import atomic_write_bytes, sanitize_text, validate_safe_path
+from scripts.sanitizer import (
+    atomic_write_bytes,
+    read_bounded_regular_text,
+    sanitize_text,
+    validate_safe_path,
+)
 from scripts.taxonomy_engine import HYPOTHESIS_IDS, LoadedAssets, load_and_validate_assets
 
 DEFAULT_OUTPUT_PATH = PROJECT_ROOT / "dashboard.html"
@@ -116,14 +121,6 @@ def detect_system_theme() -> str:
     return "light"
 
 
-def compute_all_indicator_drivers(
-    indicator_states: dict[str, dict[str, Any]],
-    assets: LoadedAssets,
-) -> list[dict[str, Any]]:
-    """Compute exact damped log-likelihood attribution across ALL assessed indicators."""
-    return compute_indicator_drivers(indicator_states, assets)
-
-
 def _scrub_indicator_excerpts(
     indicators: dict[str, dict[str, Any]],
     sensitive_terms: list[str],
@@ -165,20 +162,15 @@ def _project_rule(rule: dict[str, Any]) -> dict[str, Any]:
 
 
 def _prior_trajectory_entry(risk_profile: str, assets: LoadedAssets) -> dict[str, Any]:
-    priors = {
-        h: round(float(assets.taxonomy["prior_profiles"][risk_profile][h]), 6)
-        for h in HYPOTHESIS_IDS
-    }
-    non_benign = 1.0 - priors["tier_1_benign"]
-    prior_score = round(non_benign * 35.0, 1)
+    baseline = score_indicators({}, assets, risk_profile=risk_profile)
     inception = assets.probes_config["inception_prompt"]
     return {
         "turn": 0,
         "label": "Prior",
         "timestamp": None,
         "sanitized_excerpt": f"Baseline prior profile ({risk_profile}) before narrative evidence.",
-        "posteriors": priors,
-        "composite_risk_score": prior_score,
+        "posteriors": baseline["posteriors"],
+        "composite_risk_score": baseline["composite_risk_score"],
         "matched_indicators": [],
         "triggered_dynamic_rules": [],
         "redactions_applied": 0,
@@ -221,7 +213,7 @@ def build_scenario_dataset(
         turn_result = process_turn(
             session=session,
             narrative=turn["narrative"],
-            structured_observations=turn.get("observations") or None,
+            structured_observations=turn.get("observations"),
             assets=assets,
         )
         session = turn_result["session"]
@@ -259,7 +251,7 @@ def build_scenario_dataset(
 
     report_bundle = generate_report(session=session, assets=assets, session_purged=True)
     report_json = report_bundle["report_json"]
-    all_drivers = compute_all_indicator_drivers(session.get("indicators", {}), assets)
+    all_drivers = compute_indicator_drivers(session.get("indicators", {}), assets)
     scrubbed_indicators = _scrub_indicator_excerpts(
         session.get("indicators", {}), sensitive_terms
     )
@@ -302,7 +294,7 @@ def build_session_dataset(
     )
     report_json = report_bundle["report_json"]
     indicators = session.get("indicators", {})
-    all_drivers = compute_all_indicator_drivers(indicators, assets)
+    all_drivers = compute_indicator_drivers(indicators, assets)
 
     # Reconstruct turn-by-turn trajectory deterministically from session turn_history.
     trajectory: list[dict[str, Any]] = [_prior_trajectory_entry(risk_profile, assets)]
@@ -316,10 +308,7 @@ def build_session_dataset(
     for entry in session.get("turn_history", []):
         matched_records: list[dict[str, Any]] = []
         turn_present: set[str] = set()
-        matched_ids = entry.get("matched_indicator_ids", [])
-        if not isinstance(matched_ids, list):
-            matched_ids = []
-        for ind_id in matched_ids:
+        for ind_id in entry.get("matched_indicator_ids", ()):
             if ind_id not in indicators or ind_id not in assets.indicators_by_id:
                 continue
             rec = indicators[ind_id]
@@ -580,7 +569,7 @@ def build_report_dataset(
         if drv["id"] in indicator_states:
             indicator_states[drv["id"]]["confidence"] = drv["confidence"]
 
-    all_drivers = compute_all_indicator_drivers(indicator_states, assets)
+    all_drivers = compute_indicator_drivers(indicator_states, assets)
     active_ids = {
         k for k, v in indicator_states.items() if v.get("status") == "present"
     }
@@ -637,12 +626,79 @@ def build_report_dataset(
     }
 
 
+def _load_reference_scenarios(
+    scenarios_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Load and validate synthetic reference scenarios, returning [] if default is absent."""
+    raw_path = scenarios_path if scenarios_path is not None else DEFAULT_SCENARIOS_PATH
+    sc_path = validate_safe_path(raw_path, must_exist=False)
+    try:
+        raw = json.loads(read_bounded_regular_text(sc_path))
+    except FileNotFoundError as exc:
+        if scenarios_path is not None:
+            raise ValidationError(
+                f"Reference scenarios file not found: {sc_path}"
+            ) from exc
+        return []
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValidationError(
+            f"Unable to read or parse reference scenarios ({sc_path}): {exc}"
+        ) from exc
+
+    if not isinstance(raw, dict):
+        raise ValidationError(
+            f"Reference scenarios file ({sc_path}) must be a JSON object with a 'scenarios' list."
+        )
+    scenarios = raw.get("scenarios", [])
+    if not isinstance(scenarios, list):
+        raise ValidationError(
+            f"Reference scenarios file ({sc_path}) must be a JSON object with a 'scenarios' list."
+        )
+    for idx, sc in enumerate(scenarios):
+        if (
+            not isinstance(sc, dict)
+            or not isinstance(sc.get("id"), str)
+            or not isinstance(sc.get("label"), str)
+        ):
+            raise ValidationError(
+                f"Reference scenario at index {idx} in {sc_path} must be an object with string 'id' and 'label'."
+            )
+        if "sensitive_terms" in sc:
+            terms = sc["sensitive_terms"]
+            if not isinstance(terms, list) or not all(isinstance(t, str) for t in terms):
+                raise ValidationError(
+                    f"Reference scenario at index {idx} in {sc_path} 'sensitive_terms' must be a list of strings."
+                )
+        if "turns" in sc:
+            turns = sc["turns"]
+            if not isinstance(turns, list):
+                raise ValidationError(
+                    f"Reference scenario at index {idx} in {sc_path} 'turns' must be a list of objects."
+                )
+            for t_idx, turn in enumerate(turns):
+                if not isinstance(turn, dict) or not isinstance(turn.get("narrative"), str):
+                    raise ValidationError(
+                        f"Reference scenario at index {idx} turn {t_idx} in {sc_path} "
+                        "must be an object with a string 'narrative'."
+                    )
+                if (
+                    "observations" in turn
+                    and turn["observations"] is not None
+                    and not isinstance(turn["observations"], list)
+                ):
+                    raise ValidationError(
+                        f"Reference scenario at index {idx} turn {t_idx} in {sc_path} "
+                        "'observations' must be a list or null."
+                    )
+    return scenarios
+
+
 def build_dashboard_bundle(
     assets: LoadedAssets | None = None,
     session: dict[str, Any] | None = None,
     report_json: dict[str, Any] | None = None,
     include_reference_scenarios: bool = True,
-    scenarios_path: Path | None = None,
+    scenarios_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Assemble the complete JSON data bundle injected into dashboard.html."""
     loaded = assets or load_and_validate_assets()
@@ -659,30 +715,8 @@ def build_dashboard_bundle(
         default_dataset_id = ds["id"]
 
     if include_reference_scenarios:
-        sc_path = scenarios_path or DEFAULT_SCENARIOS_PATH
-        try:
-            raw = json.loads(sc_path.read_text(encoding="utf-8-sig"))
-        except (FileNotFoundError, IsADirectoryError) as exc:
-            if scenarios_path is not None:
-                raise ValidationError(
-                    f"Reference scenarios file not found: {sc_path}"
-                ) from exc
-            raw = None
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValidationError(
-                f"Unable to read or parse reference scenarios ({sc_path}): {exc}"
-            ) from exc
-        if raw is not None:
-            if not isinstance(raw, dict) or not isinstance(raw.get("scenarios", []), list):
-                raise ValidationError(
-                    f"Reference scenarios file ({sc_path}) must be a JSON object with a 'scenarios' list."
-                )
-            for idx, sc in enumerate(raw.get("scenarios", [])):
-                if not isinstance(sc, dict) or not isinstance(sc.get("id"), str) or not isinstance(sc.get("label"), str):
-                    raise ValidationError(
-                        f"Reference scenario at index {idx} in {sc_path} must be an object with string 'id' and 'label'."
-                    )
-                datasets.append(build_scenario_dataset(sc, loaded))
+        for sc in _load_reference_scenarios(scenarios_path):
+            datasets.append(build_scenario_dataset(sc, loaded))
 
     if not datasets:
         raise ValidationError(
@@ -847,7 +881,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.report_json is not None:
             rep_path = validate_safe_path(args.report_json, must_exist=True)
             try:
-                report_obj = json.loads(rep_path.read_text(encoding="utf-8-sig"))
+                report_obj = json.loads(read_bounded_regular_text(rep_path))
             except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise ValidationError(
                     f"Unable to read or parse report JSON ({rep_path}): {exc}"
